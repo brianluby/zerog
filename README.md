@@ -12,7 +12,7 @@ Free, open-source, and runs entirely on your local network.
 
 ## Downloads
 
-Download the latest version for your platform from the [GitHub Releases](https://github.com/reggiesoft-labs/zerog/releases/latest) page or the [official website](https://reggiesoft.com/zerog).
+Download the latest version for your platform from the [GitHub Releases](https://github.com/reggiesoft-labs/zerog/releases/latest) page or the [official website](https://reggiesoft.com/zerog). See the [Code signing policy](#code-signing-policy) and [Privacy](#privacy) sections below.
 
 | Platform | Installer | Notes |
 | :--- | :--- | :--- |
@@ -81,6 +81,25 @@ npm run tauri dev
 cd gui
 npm run tauri build
 ```
+
+---
+
+## Privacy
+
+ZeroG sends mouse, keyboard, and clipboard events only to the computers you pair it with on your local network. It has no accounts, telemetry, or analytics.
+
+The one exception is update checks. When ZeroG starts, and when you click to check for updates, it downloads a small version file from `downloads.reggiesoft.com` or GitHub Releases. Those servers see your IP address and the request, like any web download. No other information is sent.
+
+---
+
+## Code signing policy
+
+Windows releases are signed through SignPath. Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+* **Committers and reviewers**: [polson](https://github.com/polson)
+* **Approvers**: [polson](https://github.com/polson)
+
+Every signed release is built by GitHub Actions from the source code in this repository.
 
 ---
 
