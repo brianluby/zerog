@@ -13,6 +13,7 @@ use crate::platform::{EventCapture, PeerEdge, PlatformEngine, SessionEngine};
 pub(crate) mod capture;
 pub(crate) mod clipboard;
 mod click_state;
+mod cursor_lock;
 pub(crate) mod display;
 pub(crate) mod ffi;
 pub(crate) mod injection;

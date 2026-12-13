@@ -17,6 +17,7 @@ use super::capture::{
     POINTS_PER_WHEEL_NOTCH, UNITS_PER_POINT, WHEEL_DELTA_UNIT, local_source_marker,
 };
 use super::click_state::ClickState;
+use super::cursor_lock;
 use super::display::MacosDisplayManager;
 use super::ffi;
 
@@ -529,6 +530,8 @@ impl EventInjection for MacosEventInjection {
         if let Ok(mut last_pos) = self.last_position.lock() {
             *last_pos = Some(point);
         }
+        // The warp below ends with the mouse associated, so the lock is gone.
+        cursor_lock::release();
         ffi::warp_mouse_cursor_position(point)?;
         // CGWarpMouseCursorPosition suppresses subsequent mouse delta events
         // on macOS. Toggling CGAssociateMouseAndMouseCursorPosition resets the
@@ -538,16 +541,24 @@ impl EventInjection for MacosEventInjection {
     }
 
     fn lock_cursor_position(&self) -> Result<()> {
-        ffi::associate_mouse_and_cursor(false)
+        ffi::associate_mouse_and_cursor(false)?;
+        if !self.dry_run
+            && let Ok(event) = CGEvent::new(self.source.clone())
+        {
+            cursor_lock::engage(event.location());
+        }
+        Ok(())
     }
 
     fn unlock_cursor_position(&self) -> Result<()> {
+        cursor_lock::release();
         ffi::associate_mouse_and_cursor(true)
     }
 
     fn restore_cursor_position(&self, x: i32, y: i32) -> Result<()> {
         let display = MacosDisplayManager::new();
         let (clamped_x, clamped_y) = display.clamp_to_active_display(x, y)?;
+        cursor_lock::release();
         ffi::associate_mouse_and_cursor(false)?;
         let move_result = self.inject_mouse_move(clamped_x, clamped_y);
         let unlock_result = ffi::associate_mouse_and_cursor(true);
@@ -570,6 +581,7 @@ impl EventInjection for MacosEventInjection {
 impl Drop for MacosEventInjection {
     fn drop(&mut self) {
         let _ = self.release_all_keys();
+        cursor_lock::release();
         let _ = ffi::associate_mouse_and_cursor(true);
         let _ = ffi::show_cursor();
         self.cursor_hidden.store(false, Ordering::SeqCst);

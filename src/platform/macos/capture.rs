@@ -33,6 +33,7 @@ use std::process;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
+use super::cursor_lock;
 use super::ffi;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
@@ -338,6 +339,10 @@ fn handle_event_tap_callback(
         && !should_deliver_locally(&state.capture_policy);
     let deliver_locally = is_emergency || should_deliver_locally(&state.capture_policy);
 
+    if !deliver_locally && is_motion_event(event_type) {
+        cursor_lock::enforce(event.location());
+    }
+
     if event_type == CG_EVENT_FLAGS_CHANGED {
         let mac_keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
         if mac_keycode == MAC_KEY_CAPS_LOCK {
@@ -377,6 +382,16 @@ fn handle_event_tap_callback(
     } else {
         CallbackResult::Drop
     }
+}
+
+fn is_motion_event(event_type: u32) -> bool {
+    matches!(
+        event_type,
+        CG_EVENT_MOUSE_MOVED
+            | CG_EVENT_LEFT_MOUSE_DRAGGED
+            | CG_EVENT_RIGHT_MOUSE_DRAGGED
+            | CG_EVENT_OTHER_MOUSE_DRAGGED
+    )
 }
 
 fn is_emergency_key_event(event_type: u32, event: &CGEvent) -> bool {
