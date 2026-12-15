@@ -328,6 +328,12 @@ fn handle_owned_event(
         motion_session_id,
     } = event
     else {
+        if matches!(event, Event::MouseButton { pressed: true, .. }) {
+            ctx.edge_detector
+                .lock()
+                .expect("edge_detector lock poisoned")
+                .reset();
+        }
         let _ =
             process_network_event_internal(&*ctx.injection, Some(Arc::clone(&ctx.cursor)), event);
         return;

@@ -8,7 +8,12 @@ pub(crate) fn process_network_event_internal(
     use super::Event;
     match event {
         Event::MouseMove { .. } => Ok(()),
-        Event::MouseButton { button, pressed } => injection.inject_mouse_button(button, pressed),
+        Event::MouseButton { button, pressed } => {
+            if let Some(state) = cursor.as_ref() {
+                state.set_button_state(button, pressed);
+            }
+            injection.inject_mouse_button(button, pressed)
+        }
         Event::MouseWheel { delta_y, delta_x } => injection.inject_mouse_wheel(delta_x, delta_y),
         Event::KeyPress { keycode } => injection.inject_key_press(keycode),
         Event::KeyRelease { keycode } => injection.inject_key_release(keycode),

@@ -288,6 +288,58 @@ fn edge_buffer_timer_prevents_oscillation_flapping() -> Result<()> {
 
 #[test]
 #[serial]
+fn remote_button_held_blocks_crossing_the_edge() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
+        let along_axis = 500;
+
+        drive_to_edge(&pair.a, PeerEdge::Right, along_axis)?;
+        pair.a
+            .wait_for_mode(TransferMode::RemoteControl, DEFAULT_WAIT_TIMEOUT)?;
+        pair.b
+            .wait_for_mode(TransferMode::LocalControl, DEFAULT_WAIT_TIMEOUT)?;
+        pair.b.wait_for_calls("initial handoff", DEFAULT_WAIT_TIMEOUT, |calls| {
+            calls
+                .iter()
+                .any(|call| matches!(call, InjectedCall::CursorWarped { .. }))
+        })?;
+        std::thread::sleep(TRANSITION_COOLDOWN_WAIT);
+
+        // Hold the left button as if dragging a window on B, then push the
+        // cursor into B's left edge, which borders A.
+        pair.a.emit(mouse_button(0, true))?;
+        pair.b.wait_for_calls("remote button press", DEFAULT_WAIT_TIMEOUT, |calls| {
+            calls.contains(&InjectedCall::MouseButton {
+                button: 0,
+                pressed: true,
+            })
+        })?;
+        let bounds = pair.b.display_bounds();
+        for _ in 0..30 {
+            pair.a.emit(mouse_move(0, 0, -40, 0))?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_until(
+            "remote-driven cursor reaches B's left edge",
+            DEFAULT_WAIT_TIMEOUT,
+            DEFAULT_WAIT_POLL,
+            || pair.b.cursor_pos().0 == bounds.x,
+            || pair.b.debug_snapshot(),
+        )?;
+        for _ in 0..10 {
+            pair.a.emit(mouse_move(0, 0, -40, 0))?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_mode_stays(&pair.a, TransferMode::RemoteControl, MODE_STABILITY_WAIT)?;
+        assert_mode_stays(&pair.b, TransferMode::LocalControl, MODE_STABILITY_WAIT)?;
+
+        Ok(())
+    })
+}
+
+#[test]
+#[serial]
 fn small_outward_moves_cross_the_edge_without_waiting() -> Result<()> {
     with_tokio_runtime(|| {
         let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
