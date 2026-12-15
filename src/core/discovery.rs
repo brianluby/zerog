@@ -260,6 +260,33 @@ impl DiscoveryClient {
         })
     }
 
+    /// Sends a discovery event, waiting for channel space instead of
+    /// dropping the event when the consumer lags. Returns false when
+    /// discovery should stop (all receivers dropped, or stop requested
+    /// while waiting).
+    fn send_discovery_event(
+        event_tx: &mpsc::Sender<DiscoveryEvent>,
+        mut event: DiscoveryEvent,
+        stop_rx: &std_mpsc::Receiver<()>,
+    ) -> bool {
+        loop {
+            match event_tx.try_send(event) {
+                Ok(()) => return true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::debug!("all receivers dropped, stopping discovery");
+                    return false;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                    if stop_rx.try_recv().is_ok() {
+                        return false;
+                    }
+                    event = returned;
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
     fn background_loop(
         mut runtime: DiscoveryRuntime,
         event_tx: mpsc::Sender<DiscoveryEvent>,
@@ -317,11 +344,14 @@ impl DiscoveryClient {
                             use std::io::Write;
                             let _ = writeln!(f, "[mDNS send] {:?}", discovery_event);
                         }
-                        if let Err(e) = event_tx.try_send(discovery_event) {
-                            if matches!(e, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
-                                tracing::debug!("all receivers dropped, stopping discovery");
-                                break;
-                            }
+                        // Backpressure instead of dropping: a lost
+                        // Discovered/Removed event leaves the controller
+                        // with a stale peer picture until the next
+                        // announcement. This thread is dedicated, so
+                        // waiting for space is safe; the stop signal is
+                        // still honoured while waiting.
+                        if !Self::send_discovery_event(&event_tx, discovery_event, &stop_rx) {
+                            break;
                         }
                     }
                 }
@@ -663,6 +693,45 @@ mod tests {
         assert!(peer.addrs.contains(&std::net::SocketAddr::new(ips[0].parse().unwrap(), crate::core::policies::DEFAULT_PORT)));
         assert!(peer.addrs.contains(&std::net::SocketAddr::new(ips[1].parse().unwrap(), crate::core::policies::DEFAULT_PORT)));
         assert_eq!(peer.primary_addr, peer.addrs[0]);
+    }
+
+    #[test]
+    fn discovery_event_send_applies_backpressure_instead_of_dropping() {
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let make_event = |peer_id: &str| {
+            DiscoveryEvent::Discovered(DiscoveredPeer {
+                peer_id: peer_id.to_string(),
+                primary_addr: "127.0.0.1:54321".parse().unwrap(),
+                addrs: vec!["127.0.0.1:54321".parse().unwrap()],
+                hostname: format!("{peer_id}.local"),
+                fullname: format!("{peer_id}._zerog._udp.local."),
+                platform: None,
+            })
+        };
+        event_tx.try_send(make_event("peer-first")).unwrap();
+
+        let (_stop_tx, stop_rx) = std_mpsc::channel::<()>();
+        let sender_tx = event_tx.clone();
+        let handle = thread::spawn(move || {
+            DiscoveryClient::send_discovery_event(&sender_tx, make_event("peer-second"), &stop_rx)
+        });
+
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !handle.is_finished(),
+            "sender must wait for channel space instead of dropping the event"
+        );
+
+        let first = event_rx.try_recv().unwrap();
+        assert!(
+            matches!(first, DiscoveryEvent::Discovered(peer) if peer.peer_id == "peer-first")
+        );
+        assert!(handle.join().unwrap(), "send should succeed once space frees");
+
+        let second = event_rx.try_recv().unwrap();
+        assert!(
+            matches!(second, DiscoveryEvent::Discovered(peer) if peer.peer_id == "peer-second")
+        );
     }
 
     #[test]

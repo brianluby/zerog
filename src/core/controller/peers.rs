@@ -167,9 +167,17 @@ impl PeerStore {
     pub(super) fn expire_discovered(&self, peer_id: &str) {
         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
         if let Some(peer) = registry.peers.get_mut(peer_id) {
-            peer.discovered = None;
-            if peer_id.starts_with("direct-") {
-                peer.dial_state = DialState::Idle;
+            // While connected, keep the discovered entry: discovery
+            // removal during a live session is usually transient
+            // (interface flap, mDNS hiccup), and remember_connected
+            // seeded this entry with the last known listen address,
+            // which SessionLost auto-reconnect depends on. Once
+            // disconnected, a later expiry clears it as before.
+            if peer.connected.is_none() {
+                peer.discovered = None;
+                if peer_id.starts_with("direct-") {
+                    peer.dial_state = DialState::Idle;
+                }
             }
             if peer.connected.is_none() && matches!(peer.dial_state, DialState::Idle) {
                 registry.peers.remove(peer_id);
@@ -803,6 +811,41 @@ mod tests {
         assert!(!store.is_connected("peer-a"));
         assert!(store.is_discovered("peer-a"));
         assert_eq!(store.dial_state("peer-a"), DialState::Idle);
+    }
+
+    #[test]
+    fn discovery_expiry_while_connected_keeps_last_known_address_for_reconnect() {
+        let store = PeerStore::default();
+        let addr: SocketAddr = "192.168.1.5:54321".parse().unwrap();
+        // No prior discovery: remember_connected seeds the discovered
+        // entry from the connected peer (as inbound flows do).
+        store.remember_connected(ConnectedPeer {
+            peer_id: "peer-a".to_string(),
+            name: "Alpha".to_string(),
+            addr,
+            conn_addr: None,
+            virtual_bounds: None,
+            display_rects: Vec::new(),
+            direction: ConnectedPeerDirection::Inbound,
+            platform: None,
+        });
+        assert!(store.is_discovered("peer-a"));
+
+        store.expire_discovered("peer-a");
+        assert!(store.is_connected("peer-a"));
+        assert!(
+            store.is_discovered("peer-a"),
+            "last known address must survive discovery expiry while connected"
+        );
+
+        assert!(store.remove_connected("peer-a").is_some());
+        assert!(store.is_discovered("peer-a"));
+        assert_eq!(store.discovered_peer("peer-a").unwrap().primary_addr, addr);
+
+        // Once disconnected, a fresh expiry clears the retained entry.
+        store.expire_discovered("peer-a");
+        assert!(!store.is_discovered("peer-a"));
+        assert!(store.is_empty());
     }
 
     #[test]
