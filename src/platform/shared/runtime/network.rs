@@ -130,7 +130,12 @@ impl NetworkState {
         }
 
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
-        let (session_event_tx, session_event_rx) = crossbeam_channel::bounded(64);
+        // Session lifecycle events (SessionLost, InboundIdentified, pairing
+        // decisions) must never be dropped: a lost event leaves the
+        // controller believing a dead peer is still connected (or vice
+        // versa) until restart. These events are rare, so the channel is
+        // unbounded; emission stays non-blocking via try_send.
+        let (session_event_tx, session_event_rx) = crossbeam_channel::unbounded();
 
         Ok((
             Self {
@@ -254,8 +259,23 @@ impl NetworkState {
         let active_peer_id = self
             .active_target()
             .and_then(|target| self.peers.peer_id_for_addr(target));
+        // Inbound flows promote the QUIC connection (registering its
+        // remote address) before calling add_peer with the peer's
+        // advertised listen address. Clearing every non-primary mapping
+        // here would delete that connection mapping whenever the two
+        // addresses differ, so packets arriving on the connection could
+        // no longer be attributed to the peer and it would spuriously
+        // time out. Preserve the live canonical connection's address.
+        let live_conn_addr = self
+            .endpoint
+            .get_connection(peer_id)
+            .filter(|conn| !conn.is_closed())
+            .map(|conn| conn.addr());
         self.peers.clear_conn_addr_for_peer(peer_id);
         self.peers.add_peer(peer_id, name, addr, platform);
+        if let Some(conn_addr) = live_conn_addr {
+            self.peers.register_conn_addr(conn_addr, peer_id);
+        }
         if active_peer_id.as_deref() == Some(peer_id) {
             if let Some(session) = self
                 .outbound_input
@@ -681,8 +701,17 @@ impl NetworkState {
         let peer_addrs = self.peers.peer_addrs();
         let mut delivered = 0usize;
         let mut failures = Vec::new();
+        // A peer can be registered under both its listen address and its
+        // connection address (see add_peer); both resolve to the same QUIC
+        // connection, so send once per peer, not once per address.
+        let mut seen_peer_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for addr in peer_addrs {
+            if let Some(peer_id) = self.peers.peer_id_for_addr(addr)
+                && !seen_peer_ids.insert(peer_id)
+            {
+                continue;
+            }
             match self.send_packet_to(addr, events.clone()) {
                 Ok(()) => {
                     delivered += 1;
@@ -1008,6 +1037,7 @@ mod tests {
     use crate::platform::shared::test_support::{unique_test_cert_path, with_tokio_runtime};
     use crate::platform::{PeerEdge, TransferMode};
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn is_input_event_includes_keyboard_variants() {
@@ -1260,6 +1290,136 @@ mod tests {
             );
 
             assert!(result.is_err());
+            network.shutdown_endpoint();
+        });
+    }
+
+    #[test]
+    fn inbound_conn_addr_survives_add_peer() -> anyhow::Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let server_endpoint = Arc::new(QuicEndpoint::new(
+                0,
+                "local-peer",
+                CertificateStore::load_or_create(&unique_test_cert_path(
+                    "zerog-conn-addr-server",
+                ))?,
+            )?);
+            let client_endpoint = Arc::new(QuicEndpoint::new(
+                0,
+                "remote-peer",
+                CertificateStore::load_or_create(&unique_test_cert_path(
+                    "zerog-conn-addr-client",
+                ))?,
+            )?);
+            let server_addr = std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                server_endpoint.local_addr()?.port(),
+            ));
+
+            let (accepted_res, client_res) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(2), server_endpoint.accept()),
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client_endpoint.connect(server_addr, "localhost"),
+                ),
+            );
+            let accepted = accepted_res??;
+            let client_conn = client_res??;
+            let conn_addr = accepted.addr();
+
+            let config = RuntimeConfig {
+                endpoint: Arc::clone(&server_endpoint),
+                batch_window_us: 0,
+                max_events_per_packet: 32,
+                movement_cadence_us: 0,
+                clipboard_poll_interval_ms: 50,
+                clipboard_ack_timeout_ms: 200,
+            };
+            let (network, _session_rx) = NetworkState::new(&config, 1)?;
+
+            // Mirror the inbound controller flow: promote the connection
+            // (registering its remote address), then add the peer under
+            // its advertised listen address, which differs from the
+            // connection address here.
+            server_endpoint.promote_connection("remote-peer", &accepted)?;
+            network.register_conn_addr(conn_addr, "remote-peer");
+            let advertised_addr =
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 54321));
+            network.add_peer("remote-peer", "Remote", advertised_addr, None, None);
+
+            assert_eq!(
+                network.peer_id_for_conn_addr(conn_addr).as_deref(),
+                Some("remote-peer"),
+                "connection address mapping must survive add_peer"
+            );
+            assert_eq!(
+                network.peer_id_for_addr(advertised_addr).as_deref(),
+                Some("remote-peer")
+            );
+
+            // A packet arriving on the connection address must update the
+            // timeout reference used for the advertised address.
+            network.set_peer_last_recv(conn_addr, 424_242);
+            assert_eq!(network.peer_timeout_reference_us(advertised_addr), 424_242);
+
+            // Both addresses resolve to the same peer, so a broadcast must
+            // still be delivered only once.
+            network.broadcast_packet(vec![Event::Heartbeat {
+                state: PeerState::LocalControl,
+            }])?;
+            let _first = tokio::time::timeout(
+                Duration::from_secs(2),
+                client_conn.recv_datagram(),
+            )
+            .await??;
+            let second = tokio::time::timeout(
+                Duration::from_millis(300),
+                client_conn.recv_datagram(),
+            )
+            .await;
+            assert!(
+                second.is_err(),
+                "broadcast delivered a duplicate datagram to the same peer"
+            );
+
+            network.shutdown_endpoint();
+            client_conn.close(b"test done");
+            Ok::<(), anyhow::Error>(())
+        })
+    }
+
+    #[test]
+    fn session_events_are_not_dropped_when_receiver_lags() {
+        with_tokio_runtime(|| {
+            let cert_path = unique_test_cert_path("zerog-session-events-test-certs");
+            let cert_store = CertificateStore::load_or_create(&cert_path).unwrap();
+            let endpoint = Arc::new(QuicEndpoint::new(0, "local-peer", cert_store).unwrap());
+            let config = RuntimeConfig {
+                endpoint: Arc::clone(&endpoint),
+                batch_window_us: 0,
+                max_events_per_packet: 32,
+                movement_cadence_us: 0,
+                clipboard_poll_interval_ms: 50,
+                clipboard_ack_timeout_ms: 200,
+            };
+            let (network, session_rx) = NetworkState::new(&config, 1).unwrap();
+
+            // More events than the previous bounded capacity of 64.
+            for index in 0..100 {
+                network.emit_session_lost(&format!("peer-{index}"));
+            }
+
+            let mut received = 0usize;
+            while session_rx.try_recv().is_ok() {
+                received += 1;
+            }
+            assert_eq!(received, 100, "session lifecycle events must not be dropped");
+
             network.shutdown_endpoint();
         });
     }
