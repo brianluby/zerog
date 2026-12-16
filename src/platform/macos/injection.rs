@@ -552,6 +552,13 @@ impl EventInjection for MacosEventInjection {
             CGEvent::new(self.source.clone()).ok().map(|event| event.location())
         };
         cursor_lock::engage(anchor);
+        // A cursor hidden by a background app is often not redrawn until it
+        // moves, and once locked it will not move, so the Mac cursor lingers
+        // on screen after crossing to a peer. A zero-distance warp forces the
+        // redraw without the warp's 250 ms hold on the physical mouse.
+        if let Some(point) = anchor {
+            let _ = ffi::warp_mouse_cursor_position_without_suppression(point);
+        }
         Ok(())
     }
 

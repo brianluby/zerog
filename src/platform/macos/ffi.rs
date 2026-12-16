@@ -165,15 +165,6 @@ pub(super) fn show_cursor() -> Result<()> {
     }
 }
 
-/// Associates or disassociates mouse movement with cursor position.
-///
-/// When `connected` is false, physical mouse movement does not move the cursor.
-/// This is used to lock the cursor in place while sending input to a remote peer.
-///
-/// # Safety
-///
-/// Calls CGAssociateMouseAndMouseCursorPosition with a boolean parameter.
-/// This is safe to call from any thread. Returns an error if the call fails.
 /// Sets how long macOS ignores the physical mouse and keyboard after an event
 /// from `source` is posted. The default is 250 ms.
 pub(super) fn set_local_events_suppression_interval(
@@ -198,6 +189,15 @@ pub(super) fn warp_mouse_cursor_position_without_suppression(point: CGPoint) -> 
     result
 }
 
+/// Associates or disassociates mouse movement with cursor position.
+///
+/// When `connected` is false, physical mouse movement does not move the cursor.
+/// This is used to lock the cursor in place while sending input to a remote peer.
+///
+/// # Safety
+///
+/// Calls CGAssociateMouseAndMouseCursorPosition with a boolean parameter.
+/// This is safe to call from any thread. Returns an error if the call fails.
 pub(super) fn associate_mouse_and_cursor(connected: bool) -> Result<()> {
     let result = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) };
     if result == 0 {
