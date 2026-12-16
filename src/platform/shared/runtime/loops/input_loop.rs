@@ -462,6 +462,14 @@ async fn run_input_loop(
         tokio::select! {
             biased;
             Some(message) = inbound_rx.recv() => {
+                // Route local input captured before this message under the mode
+                // it was captured in. A TakeControl handled first would turn
+                // that suppressed motion into post-handoff replays that race the
+                // now-live local cursor; handled first, it is forwarded and
+                // folded into the handoff's tail replay instead.
+                if !event_rx_closed && let Ok(event) = event_rx.try_recv() {
+                    state.handle_local_events(&ctx, &mut event_rx, event, cadence_us).await;
+                }
                 state.handle_inbound_message(&endpoint, &ctx, message).await;
                 for _ in 1..MAX_INBOUND_MESSAGES_PER_TURN {
                     let Ok(pending) = inbound_rx.try_recv() else {

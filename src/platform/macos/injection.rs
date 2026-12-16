@@ -558,10 +558,27 @@ impl EventInjection for MacosEventInjection {
     fn restore_cursor_position(&self, x: i32, y: i32) -> Result<()> {
         let display = MacosDisplayManager::new();
         let (clamped_x, clamped_y) = display.clamp_to_active_display(x, y)?;
+        let point = CGPoint {
+            x: clamped_x as f64,
+            y: clamped_y as f64,
+        };
         cursor_lock::release();
         ffi::associate_mouse_and_cursor(false)?;
+        // Warp while the mouse is still detached so the cursor is already at
+        // the entry point when the local mouse goes live. A posted event alone
+        // lands asynchronously and can arrive after real movement has started.
+        // Recording the point first gives the wake-up move below a zero delta
+        // instead of a jump from wherever the cursor left.
+        if let Ok(mut last_pos) = self.last_position.lock() {
+            *last_pos = Some(point);
+        }
+        let warp_result = ffi::warp_mouse_cursor_position(point);
         let move_result = self.inject_mouse_move(clamped_x, clamped_y);
+        // Toggling association after the warp clears macOS's post-warp delta
+        // suppression (see `warp_cursor`) and leaves the mouse attached.
+        let _ = ffi::associate_mouse_and_cursor(false);
         let unlock_result = ffi::associate_mouse_and_cursor(true);
+        warp_result?;
         move_result?;
         unlock_result
     }

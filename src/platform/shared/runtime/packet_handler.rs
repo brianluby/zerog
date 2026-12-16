@@ -449,15 +449,20 @@ fn handle_take_control_request(
         request_seq,
         "cursor runtime started inbound handoff"
     );
+    // Resolve the final entry point, including motion this machine sent after
+    // the sender's handoff checkpoint, before taking the cursor back. The
+    // cursor is then placed once while it is still locked; placing it again
+    // after the local mouse is live would snap back over real movement.
+    let entry = resolve_entry_position(&handoff, outbound_motion);
     debug!(
         receiver_edge = ?handoff.receiver_edge,
-        x = handoff.position.0,
-        y = handoff.position.1,
+        x = entry.0,
+        y = entry.1,
         "TakeControl warp target"
     );
     if ctx
         .cursor
-        .transition_to_local_control(&*ctx.injection, Some(handoff.position))
+        .transition_to_local_control(&*ctx.injection, Some(entry))
         .is_err()
     {
         warn!(
@@ -484,7 +489,7 @@ fn handle_take_control_request(
         .begin_inbound(&handoff.sender_peer_id, addr, motion_session_id);
     debug_assert!(restored);
 
-    complete_handoff(ctx, conn, &handoff, smoother, outbound_motion);
+    complete_handoff(ctx, conn, &handoff, entry, smoother);
     if let Some(active) = handoff.request.caps_lock
         && let Err(error) = ctx.injection.set_caps_lock(active)
     {
@@ -593,16 +598,33 @@ fn prepare_handoff(
     })
 }
 
+fn resolve_entry_position(
+    handoff: &IncomingHandoff,
+    outbound_motion: &mut OutboundMotion,
+) -> (i32, i32) {
+    let position = handoff.position;
+    let (tail_dx, tail_dy) = outbound_motion.take_tail(handoff.request.return_motion);
+    if tail_dx == 0 && tail_dy == 0 {
+        return position;
+    }
+    clamp_to_display_union(
+        position.0.saturating_add(tail_dx),
+        position.1.saturating_add(tail_dy),
+        &handoff.topology,
+    )
+}
+
+/// Starts receiving the sender's motion. The cursor already sits at `entry`,
+/// placed by the local-control transition, so nothing is injected here.
 fn complete_handoff(
     ctx: &ThreadContext,
     conn: &Arc<PeerConnection>,
     handoff: &IncomingHandoff,
+    entry: (i32, i32),
     smoother: &mut MovementSmoother,
-    outbound_motion: &mut OutboundMotion,
 ) {
     let addr = conn.addr();
     let motion_session_id = handoff.request.motion_session_id;
-    let position = handoff.position;
     ctx.cursor.record_transition(ctx.network.mono_us());
     info!(
         domain = "runtime.transition",
@@ -613,8 +635,8 @@ fn complete_handoff(
         phase = "ReceivingSession",
         peer = %addr,
         request_seq = handoff.request_seq,
-        entry_x = position.0,
-        entry_y = position.1,
+        entry_x = entry.0,
+        entry_y = entry.1,
         "transfer mode transitioned"
     );
     ctx.network.stop_outbound_input();
@@ -626,26 +648,10 @@ fn complete_handoff(
         Some(handoff.topology.virtual_bounds),
         sender_bounds,
     );
-    smoother.snap_to(f64::from(position.0), f64::from(position.1));
+    let entry = (f64::from(entry.0), f64::from(entry.1));
+    smoother.snap_to(entry.0, entry.1);
     let _ = smoother.start_motion(handoff.sender_id, handoff.request_seq, motion_session_id);
-
-    let (tail_dx_i32, tail_dy_i32) = outbound_motion.take_tail(handoff.request.return_motion);
-    let target_pos = if tail_dx_i32 != 0 || tail_dy_i32 != 0 {
-        let replayed_x = position.0.saturating_add(tail_dx_i32);
-        let replayed_y = position.1.saturating_add(tail_dy_i32);
-        let replayed = clamp_to_display_union(replayed_x, replayed_y, &handoff.topology);
-        smoother.snap_to(f64::from(replayed.0), f64::from(replayed.1));
-        replayed
-    } else {
-        position
-    };
-    if ctx
-        .injection
-        .inject_mouse_move_subpixel(f64::from(target_pos.0), f64::from(target_pos.1))
-        .is_ok()
-    {
-        smoother.commit_injection((f64::from(target_pos.0), f64::from(target_pos.1)));
-    }
+    smoother.commit_injection(entry);
 }
 
 fn handle_release_control(ctx: &ThreadContext, smoother: &mut MovementSmoother) {
