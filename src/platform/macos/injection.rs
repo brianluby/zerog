@@ -44,6 +44,10 @@ impl MacosEventInjection {
     fn with_dry_run(dry_run: bool) -> Self {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .expect("Failed to create CGEventSource");
+        // Every posted move would otherwise make macOS ignore the physical
+        // mouse for 250 ms. The cursor placement posted when control returns
+        // here froze the local cursor for that long right after crossing back.
+        ffi::set_local_events_suppression_interval(&source, 0.0);
         if !dry_run {
             let _ = ffi::associate_mouse_and_cursor(true);
             let _ = ffi::show_cursor();
@@ -542,11 +546,12 @@ impl EventInjection for MacosEventInjection {
 
     fn lock_cursor_position(&self) -> Result<()> {
         ffi::associate_mouse_and_cursor(false)?;
-        if !self.dry_run
-            && let Ok(event) = CGEvent::new(self.source.clone())
-        {
-            cursor_lock::engage(event.location());
-        }
+        let anchor = if self.dry_run {
+            None
+        } else {
+            CGEvent::new(self.source.clone()).ok().map(|event| event.location())
+        };
+        cursor_lock::engage(anchor);
         Ok(())
     }
 
@@ -562,25 +567,25 @@ impl EventInjection for MacosEventInjection {
             x: clamped_x as f64,
             y: clamped_y as f64,
         };
-        cursor_lock::release();
-        ffi::associate_mouse_and_cursor(false)?;
-        // Warp while the mouse is still detached so the cursor is already at
-        // the entry point when the local mouse goes live. A posted event alone
-        // lands asynchronously and can arrive after real movement has started.
-        // Recording the point first gives the wake-up move below a zero delta
-        // instead of a jump from wherever the cursor left.
         if let Ok(mut last_pos) = self.last_position.lock() {
             *last_pos = Some(point);
         }
-        let warp_result = ffi::warp_mouse_cursor_position(point);
-        let move_result = self.inject_mouse_move(clamped_x, clamped_y);
-        // Toggling association after the warp clears macOS's post-warp delta
-        // suppression (see `warp_cursor`) and leaves the mouse attached.
-        let _ = ffi::associate_mouse_and_cursor(false);
+        cursor_lock::release();
+        // Place the cursor with a synchronous warp and no posted event. A
+        // posted absolute move lands asynchronously and acts like a warp that
+        // starts macOS's 250 ms hold on the physical mouse once the mouse is
+        // live again, freezing the cursor right after crossing back.
+        let warp_result = ffi::warp_mouse_cursor_position_without_suppression(point);
+        // Re-associating after the warp also clears any post-warp hold.
         let unlock_result = ffi::associate_mouse_and_cursor(true);
         warp_result?;
-        move_result?;
         unlock_result
+    }
+
+    fn wake_cursor_after_restore(&self, _x: i32, _y: i32) -> Result<()> {
+        // A posted move here would start the same 250 ms hold the restore
+        // avoids. The cursor redraws on the user's own movement.
+        Ok(())
     }
 
     fn release_all_keys(&self) -> Result<()> {

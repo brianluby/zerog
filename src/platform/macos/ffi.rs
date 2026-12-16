@@ -51,6 +51,8 @@ unsafe extern "C" {
     fn CGEventSetType(event: *mut std::ffi::c_void, event_type: u32);
     fn CGEventGetDoubleValueField(event: *const std::ffi::c_void, field: u32) -> f64;
     fn CGEventSetDoubleValueField(event: *mut std::ffi::c_void, field: u32, value: f64);
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut std::ffi::c_void, seconds: f64);
+    fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn CGEventCreateScrollWheelEvent2(
         source: *const std::ffi::c_void,
         units: u32,
@@ -172,6 +174,30 @@ pub(super) fn show_cursor() -> Result<()> {
 ///
 /// Calls CGAssociateMouseAndMouseCursorPosition with a boolean parameter.
 /// This is safe to call from any thread. Returns an error if the call fails.
+/// Sets how long macOS ignores the physical mouse and keyboard after an event
+/// from `source` is posted. The default is 250 ms.
+pub(super) fn set_local_events_suppression_interval(
+    source: &core_graphics::event_source::CGEventSource,
+    seconds: f64,
+) {
+    unsafe {
+        CGEventSourceSetLocalEventsSuppressionInterval(
+            source.as_ptr() as *mut std::ffi::c_void,
+            seconds,
+        );
+    }
+}
+
+/// Warps the cursor without macOS then ignoring the physical mouse for the
+/// default 250 ms, the same way SDL does on macOS.
+pub(super) fn warp_mouse_cursor_position_without_suppression(point: CGPoint) -> Result<()> {
+    const DEFAULT_SUPPRESSION_SECONDS: f64 = 0.25;
+    unsafe { CGSetLocalEventsSuppressionInterval(0.0) };
+    let result = warp_mouse_cursor_position(point);
+    unsafe { CGSetLocalEventsSuppressionInterval(DEFAULT_SUPPRESSION_SECONDS) };
+    result
+}
+
 pub(super) fn associate_mouse_and_cursor(connected: bool) -> Result<()> {
     let result = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) };
     if result == 0 {

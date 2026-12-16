@@ -805,7 +805,7 @@ impl CursorState {
                 y,
                 "injecting initial mouse move to wake cursor rendering"
             );
-            if let Err(error) = injection.inject_mouse_move(x, y) {
+            if let Err(error) = injection.wake_cursor_after_restore(x, y) {
                 debug!(
                     domain = "runtime.transition",
                     transition_key = "os_call_failed",

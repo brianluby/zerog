@@ -107,6 +107,12 @@ pub trait EventInjection: Send + Sync {
         self.warp_cursor(x, y)
     }
 
+    /// Posts a move at the restored position after the cursor is shown again,
+    /// so platforms that only redraw the cursor on movement show it there.
+    fn wake_cursor_after_restore(&self, x: i32, y: i32) -> Result<()> {
+        self.inject_mouse_move(x, y)
+    }
+
     /// Releases all currently held modifier keys.
     ///
     /// This should be called when transitioning control back to the local system

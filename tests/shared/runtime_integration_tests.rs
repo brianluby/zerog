@@ -453,7 +453,7 @@ fn reverse_motion_releases_control_and_restores_local_mode() -> Result<()> {
 
 #[test]
 #[serial]
-fn suppressed_motion_is_replayed_after_control_returns_to_device_host() -> Result<()> {
+fn suppressed_motion_after_control_returns_is_not_replayed_on_device_host() -> Result<()> {
     with_tokio_runtime(|| {
         let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
         let along_axis = 480;
@@ -480,20 +480,22 @@ fn suppressed_motion_is_replayed_after_control_returns_to_device_host() -> Resul
         )?;
         pair.b.clear_injected();
 
+        // Motion captured while the cursor was pinned but handled after control
+        // returned must not be replayed: a replay posts an absolute move from a
+        // stale cursor position and snaps the returning cursor back.
         pair.b.emit_captured(suppressed_mouse_move(
             entry.0, entry.1, 12, 0,
         ))?;
-        wait_until(
-            "suppressed transition motion replay",
-            DEFAULT_WAIT_TIMEOUT,
-            DEFAULT_WAIT_POLL,
-            || pair.b.cursor_pos() == (entry.0 + 12, entry.1),
-            || pair.b.debug_snapshot(),
-        )?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
 
-        assert!(pair.b.take_injected().contains(
-            &InjectedCall::MouseMoveRelative { dx: 12, dy: 0 }
-        ));
+        assert_eq!(pair.b.cursor_pos(), entry);
+        assert!(
+            !pair
+                .b
+                .take_injected()
+                .iter()
+                .any(|call| matches!(call, InjectedCall::MouseMoveRelative { .. }))
+        );
         Ok(())
     })
 }

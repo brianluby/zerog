@@ -566,11 +566,12 @@ fn process_local_event(
             return;
         }
         if !locally_delivered && !was_remote_control {
-            let dx_i32 = dx.round() as i32;
-            let dy_i32 = dy.round() as i32;
-            if dx_i32 != 0 || dy_i32 != 0 {
-                let _ = ctx.injection.inject_mouse_move_relative(dx_i32, dy_i32);
-            }
+            // Captured while the cursor was pinned for a peer but handled after
+            // control came back. Motion queued before the handoff is forwarded
+            // first and folded into the entry position, so this is at most the
+            // event or two caught mid-transition. Replaying it would post an
+            // absolute move from a cursor position read before the entry
+            // placement lands, snapping the cursor back to where it was parked.
             return;
         }
         handle_local_mouse_move(ctx, x, y, dx.round() as i32, dy.round() as i32);

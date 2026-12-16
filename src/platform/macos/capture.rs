@@ -337,10 +337,14 @@ fn handle_event_tap_callback(
 
     let is_emergency = is_emergency_key_event(event_type, event)
         && !should_deliver_locally(&state.capture_policy);
-    let deliver_locally = is_emergency || should_deliver_locally(&state.capture_policy);
+    let mut deliver_locally = is_emergency || should_deliver_locally(&state.capture_policy);
 
-    if !deliver_locally && is_motion_event(event_type) {
-        cursor_lock::enforce(event.location());
+    // A session tap cannot stop the cursor once the mouse is associated, so
+    // motion is only suppressed and forwarded while the cursor is pinned.
+    // When control is coming back the cursor is already live: its motion
+    // stays local instead of moving it here and also being replayed later.
+    if !deliver_locally && is_motion_event(event_type) && !cursor_lock::enforce(event.location()) {
+        deliver_locally = true;
     }
 
     if event_type == CG_EVENT_FLAGS_CHANGED {
