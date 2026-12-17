@@ -10,6 +10,8 @@ use crate::platform::EventCapture;
 pub(crate) mod capture;
 pub(crate) mod clipboard;
 pub(crate) mod display;
+#[cfg(feature = "linux-wayland")]
+pub(crate) mod evdev_buttons;
 pub(crate) mod injection;
 #[cfg(feature = "linux-wayland")]
 pub(crate) mod kwin;

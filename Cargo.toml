@@ -82,6 +82,7 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.10", optional = true }
+libc = "0.2"
 reis = { version = "0.2", optional = true, features = ["tokio"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }

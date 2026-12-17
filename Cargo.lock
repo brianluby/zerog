@@ -6426,6 +6426,7 @@ dependencies = [
  "futures",
  "hostname",
  "if-addrs",
+ "libc",
  "mdns-sd",
  "objc",
  "quinn",

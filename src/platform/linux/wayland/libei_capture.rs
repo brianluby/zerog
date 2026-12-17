@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use super::evdev_buttons;
 use super::portal::{self, PortalSession};
 use super::runtime::wayland_runtime_handle;
 use crate::platform::linux::keycodes;
@@ -131,6 +132,7 @@ impl LibeiCapture {
             activation_rx,
             capture_policy,
             portal,
+            evdev_buttons::pointer_button_held,
         ));
 
         Ok(())
@@ -186,6 +188,7 @@ async fn capture_loop(
     mut activation_rx: Option<tokio::sync::mpsc::UnboundedReceiver<portal::ActivatedCoords>>,
     capture_policy: Arc<AtomicU8>,
     portal: Arc<PortalSession>,
+    pointer_button_held: fn() -> Option<bool>,
 ) {
     use futures::stream::StreamExt;
     use reis::ei;
@@ -322,6 +325,24 @@ async fn capture_loop(
                     None => std::future::pending().await,
                 }
             } => {
+                if maybe_coords.is_some()
+                    && !current_policy.suppresses_local_delivery()
+                    && pointer_button_held() == Some(true)
+                {
+                    // The barrier fired mid-drag (window move, selection, file
+                    // drag). The press happened before capture began, so the
+                    // runtime cannot see it; give the pointer straight back to
+                    // the compositor so the drag stays on this machine.
+                    synced = false;
+                    pending_dx = 0.0;
+                    pending_dy = 0.0;
+                    pending_release = None;
+                    tracing::debug!(
+                        "barrier activated while a pointer button is held; releasing input capture"
+                    );
+                    portal.release_ic(None);
+                    continue;
+                }
                 if let Some(coords) = maybe_coords {
                     if let Some((x, y)) = coords.position {
                         cursor_x = (x + pending_dx).round() as i32;
@@ -665,6 +686,7 @@ mod tests {
                         crate::platform::CapturePolicy::DeliverLocally as u8,
                     )),
                     Arc::new(super::PortalSession::with_consumed_sessions()),
+                    || Some(false),
                 ));
             }
         });
@@ -765,6 +787,7 @@ mod tests {
                         crate::platform::CapturePolicy::DeliverLocally as u8,
                     )),
                     Arc::new(super::PortalSession::with_consumed_sessions()),
+                    || Some(false),
                 ));
             }
         });
@@ -848,6 +871,7 @@ mod tests {
                         crate::platform::CapturePolicy::DeliverLocally as u8,
                     )),
                     Arc::new(super::PortalSession::with_consumed_sessions()),
+                    || Some(false),
                 ));
             }
         });
@@ -947,6 +971,7 @@ mod tests {
                     Some(act_rx),
                     policy,
                     Arc::new(super::PortalSession::with_consumed_sessions()),
+                    || Some(false),
                 ));
             }
         });
@@ -1070,6 +1095,7 @@ mod tests {
                     Some(act_rx),
                     policy,
                     Arc::new(super::PortalSession::with_consumed_sessions()),
+                    || Some(false),
                 ));
             }
         });
@@ -1133,6 +1159,126 @@ mod tests {
                 dy: 40.0,
                 locally_delivered: true,
             }
+        );
+
+        cmd_tx.send(Command::Stop).ok();
+        shutdown.store(true, Ordering::SeqCst);
+        loop_thread.join().expect("capture loop thread panicked");
+        server.join();
+    }
+
+    static DRAG_TEST_BUTTON_HELD: AtomicBool = AtomicBool::new(true);
+
+    fn drag_test_button_held() -> Option<bool> {
+        Some(DRAG_TEST_BUTTON_HELD.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn barrier_activation_during_drag_forwards_nothing_until_button_released() {
+        enum Command {
+            Motion(f32, f32),
+            Stop,
+        }
+
+        DRAG_TEST_BUTTON_HELD.store(true, Ordering::SeqCst);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
+        let server = spawn(move |session| {
+            let seat = session.advertise_seat();
+            session.wait_for_bind();
+
+            let device = session.create_device(&seat, "pointer", &[DeviceCapability::Pointer]);
+
+            let serial = 2;
+            device.resume(serial);
+            device.start_emulating(serial, 1);
+            device.motion_relative(5.0, 10.0);
+            device.frame(serial, 100);
+
+            while let Ok(command) = cmd_rx.recv() {
+                match command {
+                    Command::Motion(dx, dy) => {
+                        device.motion_relative(dx, dy);
+                        device.frame(serial, 200);
+                    }
+                    Command::Stop => break,
+                }
+            }
+
+            while session.poll_requests().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let client = server.connect();
+        let fd: OwnedFd = client.into();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (act_tx, act_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let loop_thread = std::thread::spawn({
+            let shutdown = Arc::clone(&shutdown);
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test tokio runtime");
+                runtime.block_on(capture_loop(
+                    fd,
+                    tx,
+                    shutdown,
+                    Some(act_rx),
+                    Arc::new(AtomicU8::new(
+                        crate::platform::CapturePolicy::DeliverLocally as u8,
+                    )),
+                    Arc::new(super::PortalSession::with_consumed_sessions()),
+                    drag_test_button_held,
+                ));
+            }
+        });
+
+        // Barrier fires mid-drag, then the drag keeps pushing into the edge.
+        std::thread::sleep(Duration::from_millis(50));
+        act_tx
+            .send(super::portal::ActivatedCoords {
+                position: Some((1920.0, 300.0)),
+            })
+            .expect("send drag activation coords");
+        std::thread::sleep(Duration::from_millis(30));
+        cmd_tx.send(Command::Motion(3.0, 0.0)).expect("send drag motion");
+        // Outlast the activation release grace, so a late event would show up.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+        assert!(
+            rx.try_recv().is_err(),
+            "drag motion reached the runtime and could start a handoff"
+        );
+
+        // Drag over; the next barrier hit is a normal crossing.
+        DRAG_TEST_BUTTON_HELD.store(false, Ordering::SeqCst);
+        act_tx
+            .send(super::portal::ActivatedCoords {
+                position: Some((1920.0, 50.0)),
+            })
+            .expect("send crossing activation coords");
+        cmd_tx.send(Command::Motion(4.0, 0.0)).expect("send crossing motion");
+
+        let crossing = runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+            tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for crossing motion event")
+                .expect("channel closed")
+        });
+        assert!(
+            matches!(
+                crossing,
+                CapturedInputEvent::MouseMove { y: 50, locally_delivered: true, .. }
+            ),
+            "crossing motion should start from the new activation point: {crossing:?}"
         );
 
         cmd_tx.send(Command::Stop).ok();
