@@ -116,6 +116,7 @@ impl LibeiCapture {
             .take_ic_eis_fd()
             .context("no EIS fd available from InputCapture session")?;
 
+        evdev_buttons::prime();
         let activation_rx = self.portal.take_ic_activation_rx();
         let tx = self.tx.clone();
         let shutdown = Arc::clone(&self.shutdown);
