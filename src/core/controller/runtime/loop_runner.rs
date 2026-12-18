@@ -8,7 +8,7 @@ use crate::core::discovery::DiscoveryEvent;
 use crate::core::handshake::HandshakePeer;
 use crate::core::platform::engine::SessionEvent;
 use crate::events::LayoutUpdateEvent;
-use crate::quic::{QuicEndpoint, cert_fingerprint};
+use crate::quic::{PinCheck, QuicEndpoint, fingerprint_of};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -241,7 +241,7 @@ impl ControllerLoop {
                     .cert_store()
                     .lock()
                     .unwrap()
-                    .trust_peer(peer_id, &certificate);
+                    .trust_presented(peer_id, &certificate);
                 if let Err(error) = RunningController::commit_outbound_peer(
                     &discovered,
                     connected,
@@ -338,8 +338,8 @@ impl ControllerLoop {
         let certificate_trusted = {
             let cert_store = self.endpoint.cert_store();
             let store = cert_store.lock().unwrap();
-            if store.is_known_peer(peer_id) {
-                if !store.verify_fingerprint(peer_id, certificate) {
+            match store.pin_check(peer_id, certificate) {
+                PinCheck::PinnedFingerprintDiffers => {
                     tracing::warn!(
                         peer_id = %peer_id,
                         "inbound connection rejected: certificate fingerprint mismatch"
@@ -350,9 +350,8 @@ impl ControllerLoop {
                     );
                     return;
                 }
-                true
-            } else {
-                false
+                PinCheck::Trusted => true,
+                PinCheck::NotPinned => false,
             }
         };
 
@@ -429,7 +428,7 @@ impl ControllerLoop {
             .cert_store()
             .lock()
             .unwrap()
-            .remove_peer(peer_id);
+            .remove_pin(peer_id);
     }
 
     fn clear_pairing_waiters(&mut self, peer_id: &str) {
@@ -463,11 +462,11 @@ impl ControllerLoop {
     fn pairing_code_for(&self, peer_certificate: &[u8]) -> Option<String> {
         let cert_store = self.endpoint.cert_store();
         let store = cert_store.lock().unwrap();
-        let self_fingerprint = store.get_self_fingerprint()?;
-        Some(crate::core::pairing_code::pairing_code(
-            &self_fingerprint,
-            &cert_fingerprint(peer_certificate),
-        ))
+        crate::core::pairing_code::pairing_code_if_available(
+            store.get_self_fingerprint().as_ref(),
+            &fingerprint_of(peer_certificate),
+        )
+        .map(|code| code.0)
     }
 
     fn handle_pairing_decision(&mut self, peer_id: &str, approved: bool) {
@@ -513,7 +512,7 @@ impl ControllerLoop {
             .cert_store()
             .lock()
             .unwrap()
-            .trust_peer(peer_id, &pending.certificate);
+            .trust_presented(peer_id, &pending.certificate);
 
         let discovered = self.peers.discovered_peer(peer_id);
         let port = pending

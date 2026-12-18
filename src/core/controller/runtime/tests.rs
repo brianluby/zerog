@@ -9,7 +9,7 @@ use crate::core::controller::ConfigSnapshot;
 use crate::events::LayoutUpdateEvent;
 use crate::core::discovery::{DiscoveredPeer, DiscoveryEvent};
 use crate::core::events::LayoutPlacement;
-use crate::quic::{CertificateStore, cert_fingerprint};
+use crate::quic::{CertificateStore, PinCheck, fingerprint_of};
 use crate::core::platform::engine::SessionEvent;
 use crate::core::platform::traits::{DisplayManager, PermissionChecker};
 use crate::core::platform::{DisplayBounds, PeerEdge};
@@ -1156,7 +1156,7 @@ impl TestHarness {
     }
 
     fn is_cert_trusted(&self, peer_id: &str) -> bool {
-        self.endpoint.cert_store().lock().unwrap().is_known_peer(peer_id)
+        self.endpoint.cert_store().lock().unwrap().has_pin(peer_id)
     }
 
     fn drain_updates(&mut self) -> Vec<PeerUpdate> {
@@ -1206,10 +1206,7 @@ fn inbound_pairing_request_includes_authentication_code() {
                 .unwrap()
                 .0
                 .self_cert_der();
-            let expected = crate::core::pairing_code::pairing_code(
-                &cert_fingerprint(harness.endpoint.self_cert_der()),
-                &cert_fingerprint(remote_der),
-            );
+            let expected = crate::core::pairing_code::derive_pairing_code(&fingerprint_of(harness.endpoint.self_cert_der()), &fingerprint_of(remote_der)).0;
             assert_eq!(
                 code, expected,
                 "code must be derived from both certificates so a relay shows a different value"
@@ -1278,10 +1275,7 @@ fn outbound_pairing_request_carries_the_authentication_code() {
             let code = code.expect("outbound pairing must carry a code");
             assert_eq!(
                 code,
-                crate::core::pairing_code::pairing_code(
-                    &cert_fingerprint(harness.endpoint.self_cert_der()),
-                    &cert_fingerprint(&certificate),
-                )
+                crate::core::pairing_code::derive_pairing_code(&fingerprint_of(harness.endpoint.self_cert_der()), &fingerprint_of(&certificate)).0
             );
             assert!(
                 harness
@@ -1374,7 +1368,7 @@ fn inbound_fingerprint_mismatch_drops_connection() {
                 .cert_store()
                 .lock()
                 .unwrap()
-                .trust_peer("peer-imposter", b"trusted-original-cert")
+                .trust_presented("peer-imposter", b"trusted-original-cert")
                 .unwrap();
             let _ = harness.controller_loop.config_store.pair_peer("peer-imposter");
 
@@ -1402,7 +1396,7 @@ fn forget_clears_trust_and_outbound_pairing_waiter() {
                 .cert_store()
                 .lock()
                 .unwrap()
-                .trust_peer("peer-remote", &certificate)
+                .trust_presented("peer-remote", &certificate)
                 .unwrap();
             let (connection, attempt) = harness.connect_outbound("peer-remote").await;
             let addr = connection.addr();
@@ -1477,7 +1471,7 @@ fn remote_forget_clears_trust_and_outbound_pairing_waiter() {
                 .cert_store()
                 .lock()
                 .unwrap()
-                .trust_peer("peer-remote", &certificate)
+                .trust_presented("peer-remote", &certificate)
                 .unwrap();
             let (connection, attempt) = harness.connect_outbound("peer-remote").await;
             let addr = connection.addr();
@@ -1540,7 +1534,7 @@ fn stray_pairing_approved_does_not_spam_config_change() {
                 .cert_store()
                 .lock()
                 .unwrap()
-                .trust_peer("peer-remote", b"stray-cert")
+                .trust_presented("peer-remote", b"stray-cert")
                 .unwrap();
             let _ = harness.drain_updates();
 
@@ -1576,7 +1570,7 @@ fn can_repair_after_forget() {
                 .cert_store()
                 .lock()
                 .unwrap()
-                .trust_peer("peer-remote", b"old-cert")
+                .trust_presented("peer-remote", b"old-cert")
                 .unwrap();
             harness
                 .controller_loop
@@ -1700,7 +1694,7 @@ fn outbound_pairing_registers_waiter_before_reading_early_approval() {
             assert!(harness.is_connected("peer-remote"));
             assert!(harness.is_paired("peer-remote"));
             assert!(!harness.controller_loop.pending_outbound_pairings.contains_key("peer-remote"));
-            assert!(harness.endpoint.cert_store().lock().unwrap().verify_fingerprint("peer-remote", remote.self_cert_der()));
+            assert_eq!(harness.endpoint.cert_store().lock().unwrap().pin_check("peer-remote", remote.self_cert_der()), PinCheck::Trusted);
             server_task.await.unwrap();
         });
     });

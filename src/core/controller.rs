@@ -246,8 +246,8 @@ impl Controller {
         {
             // Engine stopped: no loop owns the certificate store, so forget
             // the pinned certificate on disk directly (best effort).
-            store.remove_peer(peer_id);
-            let _ = store.persist();
+            store.remove_pin(peer_id);
+            let _ = store.persist_trust_store();
         }
         let _ = self.config.unpair_peer(peer_id)?;
         let _ = self
