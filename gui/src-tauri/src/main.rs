@@ -50,6 +50,16 @@ fn main() {
             });
         }
 
+        if std::env::args().any(|arg| arg == "--input-agent") {
+            std::process::exit(match zerog::platform::service::run_input_agent() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("[input-agent] {error:#}");
+                    1
+                }
+            });
+        }
+
         let service_mode = std::env::args().any(|arg| arg == "--input-service");
         let standalone_mode = std::env::args().any(|arg| arg == "--input-service-standalone");
         if service_mode || standalone_mode {

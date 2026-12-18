@@ -24,10 +24,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
-use windows_sys::Win32::Security::RevertToSelf;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CloseWindowStation, OpenInputDesktop, SetProcessWindowStation, SetThreadDesktop,
-    HDESK, HWINSTA,
+    CloseDesktop, HDESK, OpenInputDesktop, SetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -86,8 +84,212 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     }
     STATUS_HANDLE.store(handle as isize, Ordering::SeqCst);
     report_state(SERVICE_RUNNING);
-    run_pipe_loop();
+    run_agent_supervisor();
     report_state(SERVICE_STOPPED);
+}
+
+/// Entry point of the helper the service launches into the console session.
+///
+/// It runs as SYSTEM, so it can open the secure (Winlogon) desktop where UAC
+/// prompts appear, and it lives in the user's session, so its SendInput calls
+/// reach that session's desktops. The service stops it by terminating it; the
+/// job object it was placed in also kills it if the service dies.
+pub fn run_input_agent() -> Result<()> {
+    run_pipe_loop();
+    Ok(())
+}
+
+/// Keeps exactly one input agent alive in the current console session.
+///
+/// The service itself runs in session 0, and Windows never delivers SendInput
+/// from session 0 to another session's desktop, so it cannot inject anything
+/// on its own. Instead it launches a copy of itself, with its SYSTEM token
+/// moved into the console session, and replaces that copy whenever the console
+/// session changes (fast user switching, sign-out, reconnect).
+fn run_agent_supervisor() {
+    let job = agent_job();
+    let mut agent: Option<InputAgent> = None;
+    while !stopped() {
+        let console_session = console_session_id();
+        let keep = match &agent {
+            Some(running) => running.is_alive() && Some(running.session) == console_session,
+            None => false,
+        };
+        if !keep {
+            if let Some(stale) = agent.take() {
+                stale.terminate();
+            }
+            if let Some(session) = console_session {
+                agent = InputAgent::spawn(session, job).ok();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if agent.is_some() { 250 } else { 1000 }));
+    }
+    if let Some(running) = agent.take() {
+        running.terminate();
+    }
+    if !job.is_null() {
+        unsafe {
+            CloseHandle(job);
+        }
+    }
+}
+
+fn console_session_id() -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    (session != 0xFFFF_FFFF && session != 0).then_some(session)
+}
+
+/// Job that kills every agent when the service process goes away, so a crashed
+/// service never leaves a SYSTEM injector running in the user's session.
+fn agent_job() -> HANDLE {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return job;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const core::ffi::c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        job
+    }
+}
+
+struct InputAgent {
+    process: HANDLE,
+    session: u32,
+}
+
+impl InputAgent {
+    fn spawn(session: u32, job: HANDLE) -> Result<Self> {
+        use windows_sys::Win32::Security::{
+            DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK,
+            TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TokenPrimary, TokenSessionId,
+        };
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess,
+            PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+        };
+
+        let exe = std::env::current_exe()
+            .map_err(|error| anyhow!("could not locate the service binary: {error}"))?;
+        let mut command = super::wide_null(&format!("\"{}\" --input-agent", exe.display()));
+        let mut desktop = super::wide_null(r"winsta0\default");
+
+        unsafe {
+            let mut own: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own) == 0 {
+                bail!("could not open the service token");
+            }
+            let access: TOKEN_ACCESS_MASK = TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID;
+            let mut token: HANDLE = std::ptr::null_mut();
+            let duplicated = DuplicateTokenEx(
+                own,
+                access,
+                std::ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut token,
+            );
+            CloseHandle(own);
+            if duplicated == 0 {
+                bail!("could not duplicate the service token");
+            }
+            let moved = SetTokenInformation(
+                token,
+                TokenSessionId,
+                &session as *const u32 as *const core::ffi::c_void,
+                size_of::<u32>() as u32,
+            );
+            if moved == 0 {
+                CloseHandle(token);
+                bail!("could not move the agent token into session {session}");
+            }
+
+            let mut startup: STARTUPINFOW = std::mem::zeroed();
+            startup.cb = size_of::<STARTUPINFOW>() as u32;
+            startup.lpDesktop = desktop.as_mut_ptr();
+            let mut info: PROCESS_INFORMATION = std::mem::zeroed();
+            let created = CreateProcessAsUserW(
+                token,
+                std::ptr::null(),
+                command.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                FALSE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            );
+            CloseHandle(token);
+            if created == 0 {
+                bail!(
+                    "could not start the input agent: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            // Join the job before the agent runs a single instruction, so it
+            // can never outlive the service.
+            if !job.is_null() && AssignProcessToJobObject(job, info.hProcess) == 0 {
+                TerminateProcess(info.hProcess, 1);
+                CloseHandle(info.hThread);
+                CloseHandle(info.hProcess);
+                bail!("could not tie the input agent to the service");
+            }
+            ResumeThread(info.hThread);
+            CloseHandle(info.hThread);
+            Ok(Self {
+                process: info.hProcess,
+                session,
+            })
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        unsafe { WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT }
+    }
+
+    /// Kills the agent and waits for it, so its pipe instances are gone before
+    /// a replacement creates new ones.
+    fn terminate(self) {
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+        unsafe {
+            TerminateProcess(self.process, 0);
+            WaitForSingleObject(self.process, 2000);
+        }
+    }
+}
+
+impl Drop for InputAgent {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.process);
+        }
+    }
 }
 
 unsafe extern "system" fn control_handler(
@@ -319,12 +521,10 @@ fn dispatch(cached: &mut Option<(u64, WindowsEventInjection)>, envelope: &Envelo
     let _service_order = service_inject_serial()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let _user_desktop = attach_user_input_desktop();
-    let _desktop = if _user_desktop.is_none() {
-        attach_input_desktop()
-    } else {
-        None
-    };
+    // Follow whichever desktop has input right now: the user's Default desktop
+    // or the secure Winlogon desktop a UAC prompt switches to. Only SYSTEM may
+    // open Winlogon, which is why this runs in the SYSTEM agent.
+    let _desktop = attach_input_desktop();
     let _ = match &envelope.op {
         InputOp::MouseMove { x, y } => injection.inject_mouse_move(*x, *y),
         InputOp::MouseMoveRelative { dx, dy } => injection.inject_mouse_move_relative(*dx, *dy),
@@ -496,84 +696,6 @@ static SERVICE_INJECT_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn service_inject_serial() -> &'static Mutex<()> {
     SERVICE_INJECT_SERIAL.get_or_init(|| Mutex::new(()))
-}
-
-struct UserSessionDesktop {
-    input: HDESK,
-    station: HWINSTA,
-    previous_station: HWINSTA,
-    token: HANDLE,
-}
-
-impl Drop for UserSessionDesktop {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.previous_station.is_null() {
-                SetProcessWindowStation(self.previous_station);
-            }
-            CloseDesktop(self.input);
-            CloseWindowStation(self.station);
-            RevertToSelf();
-            CloseHandle(self.token);
-        }
-    }
-}
-
-fn attach_user_input_desktop() -> Option<UserSessionDesktop> {
-    use windows_sys::Win32::Foundation::GENERIC_ALL;
-    use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
-    use windows_sys::Win32::System::RemoteDesktop::{
-        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
-    };
-    use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseWindowStation, GetProcessWindowStation, OpenWindowStationW, SetProcessWindowStation,
-    };
-
-    unsafe {
-        let session = WTSGetActiveConsoleSessionId();
-        if session == 0xFFFF_FFFF {
-            return None;
-        }
-        let mut token: HANDLE = std::ptr::null_mut();
-        if WTSQueryUserToken(session, &mut token) == 0 || token.is_null() {
-            return None;
-        }
-        if ImpersonateLoggedOnUser(token) == 0 {
-            CloseHandle(token);
-            return None;
-        }
-        let station_name = super::wide_null("WinSta0");
-        let station = OpenWindowStationW(station_name.as_ptr(), FALSE, GENERIC_ALL);
-        if station.is_null() {
-            RevertToSelf();
-            CloseHandle(token);
-            return None;
-        }
-        let previous_station = GetProcessWindowStation();
-        if SetProcessWindowStation(station) == 0 {
-            CloseWindowStation(station);
-            RevertToSelf();
-            CloseHandle(token);
-            return None;
-        }
-        let input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
-        if input.is_null() || SetThreadDesktop(input) == 0 {
-            if !input.is_null() {
-                CloseDesktop(input);
-            }
-            SetProcessWindowStation(previous_station);
-            CloseWindowStation(station);
-            RevertToSelf();
-            CloseHandle(token);
-            return None;
-        }
-        Some(UserSessionDesktop {
-            input,
-            station,
-            previous_station,
-            token,
-        })
-    }
 }
 
 struct ConnectionHandle(HANDLE);

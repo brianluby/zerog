@@ -537,18 +537,24 @@ fn is_in_secure_directory(path: &std::path::Path) -> bool {
 #[cfg(target_os = "windows")]
 fn stage_service_binary() -> Result<String> {
     let dest = staged_service_path()?;
+    let source = std::path::PathBuf::from(current_exe_path()?);
+    let source_trusted = is_in_secure_directory(&source);
     if dest.is_file() {
-        if is_in_secure_directory(&dest) {
+        if !is_in_secure_directory(&dest) {
+            bail!(
+                "staged service path is not in a secure directory: {}",
+                dest.display()
+            );
+        }
+        // Keep the staged copy only when there is no trusted build to refresh
+        // it from, or it already matches; otherwise an upgrade would keep
+        // running the previous version's service forever.
+        if !source_trusted || files_identical(&source, &dest) {
             return Ok(dest.to_string_lossy().into_owned());
         }
-        bail!(
-            "staged service path is not in a secure directory: {}",
-            dest.display()
-        );
     }
 
-    let source = std::path::PathBuf::from(current_exe_path()?);
-    if !is_in_secure_directory(&source) {
+    if !source_trusted {
         bail!(
             "input service can only be installed when ZeroG is installed in Program Files; refusing to stage from an unverified directory: {}",
             source.display()
@@ -565,6 +571,14 @@ fn stage_service_binary() -> Result<String> {
             .map_err(|error| anyhow!("could not stage service binary: {error}"))?;
     }
     Ok(dest.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn files_identical(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (std::fs::read(left), std::fs::read(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "windows")]
