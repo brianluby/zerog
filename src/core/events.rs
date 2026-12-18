@@ -268,7 +268,7 @@ pub enum Event {
         request_id: u64,
     },
     FileOffer {
-        manifest: crate::core::transfer::FileManifest,
+        manifest: crate::core::transfer::Manifest,
     },
     FileAccept {
         transfer_id: String,
@@ -278,7 +278,7 @@ pub enum Event {
         reason: String,
     },
     FileChunk {
-        chunk: crate::core::transfer::FileChunkPayload,
+        chunk: crate::core::transfer::Chunk,
     },
     FileAck {
         transfer_id: String,
@@ -505,12 +505,12 @@ mod wire_format_tests {
             },
             Event::ClipboardSyncRequest { request_id: 77 },
             Event::FileOffer {
-                manifest: crate::core::transfer::FileManifest {
+                manifest: crate::core::transfer::Manifest {
                     transfer_id: "tx-1".to_string(),
                     sender_peer_id: "peer-a".to_string(),
                     sender_name: "Desk".to_string(),
                     target_peer_id: Some("peer-b".to_string()),
-                    files: vec![crate::core::transfer::FileItem {
+                    files: vec![crate::core::transfer::ManifestFile {
                         id: "f-1".to_string(),
                         name: "test.txt".to_string(),
                         size: 4,
@@ -526,7 +526,7 @@ mod wire_format_tests {
                 reason: "cancelled".to_string(),
             },
             Event::FileChunk {
-                chunk: crate::core::transfer::FileChunkPayload {
+                chunk: crate::core::transfer::Chunk {
                     transfer_id: "tx-1".to_string(),
                     file_id: "f-1".to_string(),
                     offset: 0,
