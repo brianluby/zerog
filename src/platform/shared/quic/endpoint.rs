@@ -15,7 +15,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
-use super::cert_store::CertificateStore;
+use super::cert_store::{CertificateStore, SelfCertificatePair};
 use super::connection::PeerConnection;
 
 const MAX_DATAGRAM_SIZE: usize = 1200;
@@ -102,12 +102,15 @@ impl QuicEndpoint {
     pub fn new(port: u16, peer_id: &str, mut cert_store: CertificateStore) -> Result<Self> {
         let runtime_handle = quic_runtime_handle();
 
-        let (cert_der, key_der) = cert_store
-            .get_or_create_self_cert(peer_id)
+        let self_pair = cert_store
+            .self_certificate_pair(peer_id)
             .context("failed to get or create self certificate")?;
 
-        let server_config =
-            configure_server(&cert_der, &key_der).context("failed to configure QUIC server")?;
+        let server_config = configure_server(
+            &self_pair.certificate_der,
+            &self_pair.private_key_der,
+        )
+        .context("failed to configure QUIC server")?;
 
         let bind_addr: SocketAddr = if port == 0 {
             "0.0.0.0:0".parse().unwrap()
@@ -130,6 +133,10 @@ impl QuicEndpoint {
         )
         .context("failed to create QUIC endpoint")?;
 
+        let SelfCertificatePair {
+            certificate_der: cert_der,
+            private_key_der: key_der,
+        } = self_pair;
         let client_config =
             configure_client(&cert_der, &key_der).context("failed to configure QUIC client")?;
         endpoint.set_default_client_config(client_config);
@@ -1407,7 +1414,8 @@ mod tests {
     ) -> Result<quinn::Endpoint, anyhow::Error> {
         let mut store =
             CertificateStore::load_or_create(&dir.path().join(format!("raw-{peer_id}")))?;
-        let (cert_der, key_der) = store.get_or_create_self_cert(peer_id)?;
+        let self_pair = store.self_certificate_pair(peer_id)?;
+        let (cert_der, key_der) = (self_pair.certificate_der, self_pair.private_key_der);
         let mut endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,

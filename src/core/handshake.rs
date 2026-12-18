@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::peer_state::canonical_peer_id;
 use crate::core::platform::DisplayBounds;
-use crate::quic::{PeerConnection, QuicEndpoint};
+use crate::quic::{PeerConnection, PinCheck, QuicEndpoint};
 use tokio::time::timeout;
 use tracing::debug;
 
@@ -280,17 +280,18 @@ impl HandshakeClient {
                 let certificate_trusted = {
                     let cert_store = self.endpoint.cert_store();
                     let store = cert_store.lock().unwrap();
-                    let known = store.is_known_peer(&peer.peer_id);
-                    let matches = store.verify_fingerprint(&peer.peer_id, &certificate);
-                    if known && !matches {
-                        drop(store);
-                        attempt.abort(b"certificate fingerprint mismatch");
-                        return Err(CoreError::Connection(format!(
-                            "certificate fingerprint mismatch for peer {}",
-                            peer.peer_id
-                        )));
+                    match store.pin_check(&peer.peer_id, &certificate) {
+                        PinCheck::PinnedFingerprintDiffers => {
+                            drop(store);
+                            attempt.abort(b"certificate fingerprint mismatch");
+                            return Err(CoreError::Connection(format!(
+                                "certificate fingerprint mismatch for peer {}",
+                                peer.peer_id
+                            )));
+                        }
+                        PinCheck::Trusted => true,
+                        PinCheck::NotPinned => false,
                     }
-                    matches
                 };
                 if let Err(error) = self
                     .endpoint
@@ -387,8 +388,8 @@ impl HandshakeResponder {
         {
             let cert_store = endpoint.cert_store();
             let store = cert_store.lock().unwrap();
-            if store.is_known_peer(&request.peer_id)
-                && !store.verify_fingerprint(&request.peer_id, &certificate)
+            if store.pin_check(&request.peer_id, &certificate)
+                == PinCheck::PinnedFingerprintDiffers
             {
                 return Err(CoreError::Connection(format!(
                     "inbound certificate fingerprint mismatch for peer {}",
@@ -413,10 +414,16 @@ impl HandshakeResponder {
     }
 }
 
-pub(crate) async fn write_hello_message(
-    stream: &mut quinn::SendStream,
-    peer: &HandshakePeer,
-) -> CoreResult<()> {
+/// Why a hello payload could not be encoded or decoded.
+#[derive(Debug)]
+pub enum HelloError {
+    TooLarge { received_len: usize },
+    Malformed(String),
+}
+
+/// Serialises a peer identity into the wire hello payload. Field order is the
+/// bincode contract (`HelloMessage` above) and must not change.
+pub fn encode_hello(peer: &HandshakePeer) -> Result<Vec<u8>, HelloError> {
     let hello = HelloMessage {
         peer_id: peer.peer_id.clone(),
         // The GUI/runtime does not yet track a separate instance id. Use a
@@ -436,41 +443,22 @@ pub(crate) async fn write_hello_message(
         cert_der: peer.cert_der.clone(),
     };
     let data = bincode::serialize(&hello)
-        .map_err(|e| CoreError::Connection(format!("failed to serialize hello message: {}", e)))?;
+        .map_err(|e| HelloError::Malformed(format!("failed to serialize hello message: {e}")))?;
     if data.len() > MAX_HELLO_MESSAGE_SIZE {
-        return Err(CoreError::Connection(format!(
-            "hello message too large: {} > {}",
-            data.len(),
-            MAX_HELLO_MESSAGE_SIZE
-        )));
+        return Err(HelloError::TooLarge {
+            received_len: data.len(),
+        });
     }
-    let len = u32::try_from(data.len())
-        .map_err(|_| CoreError::Connection("hello message too large".to_string()))?;
-    tokio::io::AsyncWriteExt::write_all(stream, &len.to_le_bytes())
-        .await
-        .map_err(|e| CoreError::Connection(format!("failed to write hello length: {}", e)))?;
-    tokio::io::AsyncWriteExt::write_all(stream, &data)
-        .await
-        .map_err(|e| CoreError::Connection(format!("failed to write hello payload: {}", e)))?;
-    Ok(())
+    Ok(data)
 }
 
-pub(crate) async fn read_hello_message(
-    stream: &mut quinn::RecvStream,
-) -> CoreResult<HandshakePeer> {
-    let mut len_buf = [0u8; 4];
-    tokio::io::AsyncReadExt::read_exact(stream, &mut len_buf)
-        .await
-        .map_err(|e| CoreError::Connection(format!("failed to read hello length: {}", e)))?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    validate_hello_message_len(len)?;
-    let mut data = vec![0u8; len];
-    tokio::io::AsyncReadExt::read_exact(stream, &mut data)
-        .await
-        .map_err(|e| CoreError::Connection(format!("failed to read hello payload: {}", e)))?;
-
+/// Decodes a wire hello payload: current bincode, then legacy bincode (same
+/// minus `listen_port`/`cert_der`), then JSON of the current shape. The
+/// returned peer's `certificate` stays `None` — the handshake layer attaches
+/// the TLS-presented certificate, never a value from the payload.
+pub fn decode_hello(data: &[u8]) -> Result<HandshakePeer, HelloError> {
     let (peer_id, name, bounds, rects, platform, auto_connect, listen_port, cert_der) =
-        if let Ok(hello) = bincode::deserialize::<HelloMessage>(&data) {
+        if let Ok(hello) = bincode::deserialize::<HelloMessage>(data) {
             (
                 hello.peer_id,
                 hello.name,
@@ -481,7 +469,7 @@ pub(crate) async fn read_hello_message(
                 hello.listen_port,
                 hello.cert_der,
             )
-        } else if let Ok(legacy) = bincode::deserialize::<LegacyHelloMessage>(&data) {
+        } else if let Ok(legacy) = bincode::deserialize::<LegacyHelloMessage>(data) {
             (
                 legacy.peer_id,
                 legacy.name,
@@ -493,8 +481,8 @@ pub(crate) async fn read_hello_message(
                 None,
             )
         } else {
-            let hello: HelloMessage = serde_json::from_slice(&data)
-                .map_err(|e| CoreError::Connection(format!("failed to decode hello message: {}", e)))?;
+            let hello: HelloMessage = serde_json::from_slice(data)
+                .map_err(|e| HelloError::Malformed(format!("failed to decode hello message: {e}")))?;
             (
                 hello.peer_id,
                 hello.name,
@@ -523,6 +511,51 @@ pub(crate) async fn read_hello_message(
     Ok(peer)
 }
 
+pub(crate) async fn write_hello_message(
+    stream: &mut quinn::SendStream,
+    peer: &HandshakePeer,
+) -> CoreResult<()> {
+    let data = encode_hello(peer).map_err(|error| match error {
+        HelloError::TooLarge { received_len } => CoreError::Connection(format!(
+            "hello message too large: {} > {}",
+            received_len, MAX_HELLO_MESSAGE_SIZE
+        )),
+        HelloError::Malformed(message) => CoreError::Connection(message),
+    })?;
+    let len = u32::try_from(data.len())
+        .map_err(|_| CoreError::Connection("hello message too large".to_string()))?;
+    tokio::io::AsyncWriteExt::write_all(stream, &len.to_le_bytes())
+        .await
+        .map_err(|e| CoreError::Connection(format!("failed to write hello length: {}", e)))?;
+    tokio::io::AsyncWriteExt::write_all(stream, &data)
+        .await
+        .map_err(|e| CoreError::Connection(format!("failed to write hello payload: {}", e)))?;
+    Ok(())
+}
+
+pub(crate) async fn read_hello_message(
+    stream: &mut quinn::RecvStream,
+) -> CoreResult<HandshakePeer> {
+    let mut len_buf = [0u8; 4];
+    tokio::io::AsyncReadExt::read_exact(stream, &mut len_buf)
+        .await
+        .map_err(|e| CoreError::Connection(format!("failed to read hello length: {}", e)))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    validate_hello_message_len(len)?;
+    let mut data = vec![0u8; len];
+    tokio::io::AsyncReadExt::read_exact(stream, &mut data)
+        .await
+        .map_err(|e| CoreError::Connection(format!("failed to read hello payload: {}", e)))?;
+    decode_hello(&data).map_err(|error| match error {
+        HelloError::TooLarge { received_len } => CoreError::Connection(format!(
+            "hello message length {} exceeds maximum {}",
+            received_len, MAX_HELLO_MESSAGE_SIZE
+        )),
+        HelloError::Malformed(message) => CoreError::Connection(message),
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +563,50 @@ mod tests {
     use anyhow::Result;
     use std::net::{Ipv4Addr, SocketAddr};
     use tempfile::TempDir;
+
+    #[test]
+    fn hello_roundtrip_preserves_fields_and_trust_boundary() {
+        let peer = HandshakePeer::remote(
+            "Peer-A",
+            "Peer A",
+            None,
+            vec![],
+            Some("linux".to_string()),
+            true,
+        )
+        .with_listen_port(Some(1234))
+        .with_cert_der(Some(vec![9, 9, 9]));
+        let mut peer = peer;
+        peer.certificate = Some(vec![1, 2, 3]);
+
+        let decoded = decode_hello(&encode_hello(&peer).unwrap()).unwrap();
+        assert_eq!(decoded.peer_id, "peer-a");
+        assert_eq!(decoded.name, "Peer A");
+        assert_eq!(decoded.platform.as_deref(), Some("linux"));
+        assert!(decoded.is_auto_connect);
+        assert_eq!(decoded.listen_port, Some(1234));
+        // Carried as untrusted metadata…
+        assert_eq!(decoded.cert_der, Some(vec![9, 9, 9]));
+        // …but the TLS-presented certificate never comes from the payload.
+        assert_eq!(decoded.certificate, None);
+    }
+
+    #[test]
+    fn legacy_hello_without_listen_port_or_cert_decodes_with_none() {
+        let legacy = LegacyHelloMessage {
+            peer_id: "legacy-peer".to_string(),
+            instance_id: "legacy-peer".to_string(),
+            name: "Legacy".to_string(),
+            display_bounds: None,
+            display_rects: vec![],
+            platform: None,
+            is_auto_connect: false,
+        };
+        let decoded = decode_hello(&bincode::serialize(&legacy).unwrap()).unwrap();
+        assert_eq!(decoded.peer_id, "legacy-peer");
+        assert_eq!(decoded.listen_port, None);
+        assert_eq!(decoded.cert_der, None);
+    }
 
     #[test]
     fn handshake_client_completes_stream_hello_exchange() -> Result<()> {
@@ -744,7 +821,7 @@ mod tests {
 
             let mut server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             // Pin the wrong certificate for the client peer.
-            server_store.trust_peer("client-peer", other.self_cert_der())?;
+            server_store.trust_presented("client-peer", other.self_cert_der())?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
             let server = Arc::new(QuicEndpoint::new(0, "server-peer", server_store)?);
@@ -803,7 +880,7 @@ mod tests {
 
             let mut client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
             // Pin the wrong certificate for the server peer.
-            client_store.trust_peer("server-peer", other.self_cert_der())?;
+            client_store.trust_presented("server-peer", other.self_cert_der())?;
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
 
             let server = Arc::new(QuicEndpoint::new(0, "server-peer", server_store)?);

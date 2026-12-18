@@ -20,7 +20,9 @@ pub(crate) mod sys;
 
 pub mod quic {
     pub use crate::platform::shared::quic::{
-        CertificateStore, PeerConnection, QuicEndpoint, cert_fingerprint, max_datagram_size,
+        CertificateFilesError, CertificateLocations, CertificateStore, Fingerprint, PeerConnection,
+        PinCheck, QuicEndpoint, SelfCertificatePair, TrustOutcome, fingerprint_from_persisted,
+        fingerprint_of, fingerprint_to_persisted, max_datagram_size, resolve_certificate_locations,
     };
 }
 
