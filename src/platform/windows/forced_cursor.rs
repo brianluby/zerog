@@ -43,8 +43,12 @@ impl ForcedCursor {
             return;
         };
         if user_settings.dwFlags & MKF_MOUSEKEYSON != 0 {
-            // The user already runs Mouse Keys, so the pointer is visible.
-            return;
+            // Working Mouse Keys makes Windows report a mouse, so getting here
+            // means the setting reads on without being in effect (seen on a
+            // real PC). Switching it off first makes the switch on below take.
+            let mut off = user_settings;
+            off.dwFlags &= !MKF_MOUSEKEYSON;
+            write_mouse_keys(off);
         }
 
         let mut forced = user_settings;
