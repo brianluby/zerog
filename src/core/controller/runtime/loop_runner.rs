@@ -166,11 +166,10 @@ impl ControllerLoop {
                     "no peers discovered via mDNS; triggering subnet scan fallback"
                 );
                 let discovered =
-                    crate::core::discovery::subnet_scanner::scan_subnets(
+                    crate::core::discovery::subnet_scanner::SubnetScanner::new(
                         Arc::clone(&endpoint),
-                        local_peer.clone(),
-                        port,
                     )
+                    .scan(local_peer.clone(), port)
                     .await;
                 for peer in discovered {
                     let _ = controller_tx

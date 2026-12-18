@@ -60,6 +60,74 @@ pub enum DiscoveryEvent {
     },
 }
 
+/// The local advertisement: service type, instance name, host FQDN, port and
+/// TXT entries built for one discovery run (§B2/§B6). TXT entry order is part
+/// of the inter-machine contract and must not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advertisement {
+    pub service_type: String,
+    pub instance_name: String,
+    pub host_fqdn: String,
+    pub port: u16,
+    pub txt_entries: Vec<(String, String)>,
+}
+
+impl Advertisement {
+    pub fn new(
+        port: u16,
+        display_name: Option<&str>,
+        peer_id: Option<&str>,
+        cert_fingerprint: Option<&str>,
+        hostname: &str,
+    ) -> Self {
+        let instance = Discovery::non_empty_trimmed(display_name)
+            .map(Discovery::normalize_hostname)
+            .map(|h| Discovery::sanitize_instance(&h))
+            .unwrap_or_else(|| Discovery::sanitize_instance(hostname));
+        let instance_name = if let Some(pid) = Discovery::non_empty_trimmed(peer_id) {
+            let suffix = &pid[..pid.len().min(8)];
+            format!("{instance}-{suffix}")
+        } else {
+            instance.clone()
+        };
+        let host_fqdn = format!("{}.local.", Discovery::sanitize_host(hostname));
+        let mut txt_entries = vec![
+            (TXT_KEY_NAME.to_string(), instance),
+            (TXT_KEY_HOSTNAME.to_string(), hostname.to_string()),
+            (
+                TXT_KEY_PLATFORM.to_string(),
+                std::env::consts::OS.to_string(),
+            ),
+        ];
+        if let Some(pid) = Discovery::non_empty_trimmed(peer_id) {
+            txt_entries.push((TXT_KEY_PEER_ID.to_string(), pid.to_string()));
+        }
+        if let Some(fp) = Discovery::non_empty_trimmed(cert_fingerprint) {
+            txt_entries.push((TXT_KEY_CERT_FINGERPRINT.to_string(), fp.to_string()));
+        }
+        Self {
+            service_type: Discovery::service_type(),
+            instance_name,
+            host_fqdn,
+            port,
+            txt_entries,
+        }
+    }
+
+    fn to_service_info(&self) -> Result<ServiceInfo> {
+        Ok(ServiceInfo::new(
+            &self.service_type,
+            &self.instance_name,
+            &self.host_fqdn,
+            &[] as &[&str],
+            self.port,
+            &self.txt_entries[..],
+        )
+        .context("Failed to build mDNS service info")?
+        .enable_addr_auto())
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedServicePeer {
     peer_id: String,
@@ -85,21 +153,21 @@ impl Drop for DiscoveryRuntime {
     }
 }
 
-/// Push-based DiscoveryClient that runs mDNS discovery in a background thread.
-pub struct DiscoveryClient {
+/// Push-based Discovery that runs mDNS discovery in a background thread.
+pub struct Discovery {
     stop_tx: Option<std_mpsc::Sender<()>>,
     join_handle: Option<thread::JoinHandle<()>>,
     disabled_event_tx: Option<mpsc::Sender<DiscoveryEvent>>,
 }
 
-impl Default for DiscoveryClient {
+impl Default for Discovery {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DiscoveryClient {
-    /// Creates a new empty DiscoveryClient with no background thread yet.
+impl Discovery {
+    /// Creates a new empty Discovery with no background thread yet.
     ///
     /// Call `start()` to begin discovery and advertising.
     pub fn new() -> Self {
@@ -110,7 +178,7 @@ impl DiscoveryClient {
         }
     }
 
-    /// Starts the DiscoveryClient with the given parameters.
+    /// Starts the Discovery with the given parameters.
     ///
     /// This spawns a background thread that:
     /// - Creates a ServiceDaemon
@@ -223,8 +291,14 @@ impl DiscoveryClient {
 
         let (local_service_fullname, service_info) = if port > 0 {
             let hostname = Self::local_hostname();
-            let info =
-                Self::build_service_info(port, display_name, peer_id, cert_fingerprint, &hostname)?;
+            let info = Advertisement::new(
+                port,
+                display_name,
+                peer_id,
+                cert_fingerprint,
+                &hostname,
+            )
+            .to_service_info()?;
             let fullname = info.get_fullname().to_owned();
             daemon
                 .register(info.clone())
@@ -331,19 +405,11 @@ impl DiscoveryClient {
 
             match runtime.browse_rx.recv_timeout(DISCOVERY_POLL_INTERVAL) {
                 Ok(event) => {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/zerog_debug.log") {
-                        use std::io::Write;
-                        let _ = writeln!(f, "[mDNS event] {:?}", event);
-                    }
                     if let Some(discovery_event) = Self::discovery_event_from_service_event(
                         event,
                         runtime.local_service_fullname.as_deref(),
                         &mut runtime.peers_by_service_fullname,
                     ) {
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/zerog_debug.log") {
-                            use std::io::Write;
-                            let _ = writeln!(f, "[mDNS send] {:?}", discovery_event);
-                        }
                         // Backpressure instead of dropping: a lost
                         // Discovered/Removed event leaves the controller
                         // with a stale peer picture until the next
@@ -367,55 +433,6 @@ impl DiscoveryClient {
                 }
             }
         }
-    }
-
-    fn build_service_info(
-        port: u16,
-        display_name: Option<&str>,
-        peer_id: Option<&str>,
-        cert_fingerprint: Option<&str>,
-        hostname: &str,
-    ) -> Result<ServiceInfo> {
-        let service_type = Self::service_type();
-
-        let instance = Self::non_empty_trimmed(display_name)
-            .map(Self::normalize_hostname)
-            .map(|h| Self::sanitize_instance(&h))
-            .unwrap_or_else(|| Self::sanitize_instance(hostname));
-        let instance_name = if let Some(pid) = Self::non_empty_trimmed(peer_id) {
-            let suffix = &pid[..pid.len().min(8)];
-            format!("{instance}-{suffix}")
-        } else {
-            instance.clone()
-        };
-        let host_fqdn = format!("{}.local.", Self::sanitize_host(hostname));
-        let mut properties = vec![
-            (TXT_KEY_NAME.to_string(), instance),
-            (TXT_KEY_HOSTNAME.to_string(), hostname.to_string()),
-            (
-                TXT_KEY_PLATFORM.to_string(),
-                std::env::consts::OS.to_string(),
-            ),
-        ];
-
-        if let Some(pid) = Self::non_empty_trimmed(peer_id) {
-            properties.push((TXT_KEY_PEER_ID.to_string(), pid.to_string()));
-        }
-
-        if let Some(fp) = Self::non_empty_trimmed(cert_fingerprint) {
-            properties.push((TXT_KEY_CERT_FINGERPRINT.to_string(), fp.to_string()));
-        }
-
-        let info = ServiceInfo::new(
-            &service_type,
-            &instance_name,
-            &host_fqdn,
-            &[] as &[&str],
-            port,
-            &properties[..],
-        )
-        .context("Failed to build mDNS service info")?;
-        Ok(info.enable_addr_auto())
     }
 
     fn discovery_event_from_service_event(
@@ -630,7 +647,7 @@ impl DiscoveryClient {
         }
     }
 
-    /// Stops the DiscoveryClient and joins the background thread.
+    /// Stops the Discovery and joins the background thread.
     pub fn stop(&mut self) {
         // Send stop signal
         if let Some(ref tx) = self.stop_tx {
@@ -647,7 +664,7 @@ impl DiscoveryClient {
     }
 }
 
-impl Drop for DiscoveryClient {
+impl Drop for Discovery {
     fn drop(&mut self) {
         self.stop();
     }
@@ -658,8 +675,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn advertisement_text_entries_keep_contract_order() {
+        let adv = Advertisement::new(
+            policies::DEFAULT_PORT,
+            Some("My Machine!"),
+            Some("peer-test-123"),
+            Some("fp-1"),
+            "test-host",
+        );
+        assert_eq!(adv.instance_name, "MyMachine-peer-tes");
+        assert_eq!(adv.host_fqdn, "test-host.local.");
+        assert_eq!(adv.port, policies::DEFAULT_PORT);
+        let keys: Vec<&str> = adv.txt_entries.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                TXT_KEY_NAME,
+                TXT_KEY_HOSTNAME,
+                TXT_KEY_PLATFORM,
+                TXT_KEY_PEER_ID,
+                TXT_KEY_CERT_FINGERPRINT
+            ]
+        );
+        // Blank optional values are omitted from the TXT record.
+        let bare = Advertisement::new(policies::DEFAULT_PORT, None, None, Some("  "), "test-host");
+        assert_eq!(bare.txt_entries.len(), 3);
+        assert_eq!(bare.instance_name, "test-host");
+    }
+
+    #[test]
     fn local_ipv4_addrs_finds_addresses() {
-        let addrs = DiscoveryClient::local_ipv4_addrs();
+        let addrs = Discovery::local_ipv4_addrs();
         assert!(!addrs.is_empty(), "Should find at least one local IPv4 address");
         for ip in addrs {
             assert!(!ip.is_loopback());
@@ -684,7 +730,7 @@ mod tests {
         )
         .expect("service info should build");
 
-        let peer = DiscoveryClient::discovered_peer_from_service_info(&info)
+        let peer = Discovery::discovered_peer_from_service_info(&info)
             .expect("should parse discovered peer");
 
         assert_eq!(peer.peer_id, "peer-test-123");
@@ -713,7 +759,7 @@ mod tests {
         let (_stop_tx, stop_rx) = std_mpsc::channel::<()>();
         let sender_tx = event_tx.clone();
         let handle = thread::spawn(move || {
-            DiscoveryClient::send_discovery_event(&sender_tx, make_event("peer-second"), &stop_rx)
+            Discovery::send_discovery_event(&sender_tx, make_event("peer-second"), &stop_rx)
         });
 
         thread::sleep(Duration::from_millis(100));
@@ -744,11 +790,11 @@ mod tests {
             ((second.clone(), 7), "peer-a".to_string()),
         ]);
 
-        assert!(DiscoveryClient::remove_interface_service(&mut known, first.clone(), 9).is_none());
-        assert!(DiscoveryClient::remove_interface_service(&mut known, first.clone(), 4).is_none());
-        assert!(DiscoveryClient::remove_interface_service(&mut known, first, 7).is_none());
+        assert!(Discovery::remove_interface_service(&mut known, first.clone(), 9).is_none());
+        assert!(Discovery::remove_interface_service(&mut known, first.clone(), 4).is_none());
+        assert!(Discovery::remove_interface_service(&mut known, first, 7).is_none());
         let event =
-            DiscoveryClient::remove_interface_service(&mut known, second.clone(), 7).unwrap();
+            Discovery::remove_interface_service(&mut known, second.clone(), 7).unwrap();
         assert!(
             matches!(event, DiscoveryEvent::Removed { fullname, peer_id } if fullname == second && peer_id == "peer-a")
         );
@@ -757,13 +803,14 @@ mod tests {
 
     #[test]
     fn advertisement_refreshes_interface_addresses_without_a_startup_snapshot() {
-        let info = DiscoveryClient::build_service_info(
+        let info = Advertisement::new(
             policies::DEFAULT_PORT,
             Some("Test"),
             Some("peer-test-123"),
             None,
             "test-host",
         )
+        .to_service_info()
         .unwrap();
 
         assert!(info.is_addr_auto());
@@ -794,7 +841,7 @@ mod tests {
         )
         .expect("service info should build");
 
-        let peer = DiscoveryClient::discovered_peer_from_service_info(&info)
+        let peer = Discovery::discovered_peer_from_service_info(&info)
             .expect("should parse discovered peer");
 
         assert_eq!(peer.addrs.len(), 1);

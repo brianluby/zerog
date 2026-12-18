@@ -367,7 +367,7 @@ impl Controller {
 
     fn local_peer_snapshot(&self) -> PeerSnapshot {
         let (virtual_bounds, display_rects) = self.local_display_topology();
-        let addr = crate::core::discovery::DiscoveryClient::local_ipv4_addrs()
+        let addr = crate::core::discovery::Discovery::local_ipv4_addrs()
             .first()
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "local".to_string());

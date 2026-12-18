@@ -7,7 +7,7 @@ use crate::core::controller::identity::{LocalIdentity, cert_path};
 use crate::core::controller::peer_connector::{PeerConnector, SharedPeerConnector};
 use crate::core::controller::peers::{ConnectedPeer, PeerStore};
 use crate::core::controller::{ConfigSnapshot, CoreError, CoreResult, EnginePairFactory};
-use crate::core::discovery::{DiscoveredPeer, DiscoveryClient, DiscoveryEvent};
+use crate::core::discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
 use crate::core::handshake::HandshakePeer;
 use crate::core::peer_state::{ConnectionStatus, PeerRuntimeStateSnapshot};
 use crate::core::platform::types::PeerEdge;
@@ -24,7 +24,7 @@ pub(crate) struct RunningController {
     pub(super) platform: Arc<dyn crate::core::platform::PlatformEngine>,
     pub(super) session: Arc<dyn crate::core::platform::SessionEngine>,
     pub(super) peers: Arc<PeerStore>,
-    pub(super) discovery: DiscoveryClient,
+    pub(super) discovery: Discovery,
     pub(super) updates: Arc<broadcast::Sender<PeerUpdate>>,
     pub(super) controller_tx: mpsc::Sender<ControllerEvent>,
     pub(super) shutdown_tx: oneshot::Sender<()>,
@@ -34,13 +34,13 @@ pub(crate) struct RunningController {
 }
 
 pub(crate) struct StartupGuard {
-    discovery: Option<DiscoveryClient>,
+    discovery: Option<Discovery>,
     platform: Option<Arc<dyn crate::core::platform::PlatformEngine>>,
     session: Option<Arc<dyn crate::core::platform::SessionEngine>>,
 }
 
 impl StartupGuard {
-    pub(super) fn new(discovery: DiscoveryClient) -> Self {
+    pub(super) fn new(discovery: Discovery) -> Self {
         Self {
             discovery: Some(discovery),
             platform: None,
@@ -48,7 +48,7 @@ impl StartupGuard {
         }
     }
 
-    pub(super) fn complete(mut self) -> DiscoveryClient {
+    pub(super) fn complete(mut self) -> Discovery {
         self.platform.take();
         self.session.take();
         self.discovery
@@ -84,7 +84,7 @@ impl RunningController {
         primary_edge: PeerEdge,
         updates: Arc<broadcast::Sender<PeerUpdate>>,
     ) -> CoreResult<Self> {
-        let mut discovery = DiscoveryClient::new();
+        let mut discovery = Discovery::new();
         let discovery_rx = discovery
             .start(
                 port,

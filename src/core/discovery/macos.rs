@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::mpsc;
-use crate::core::discovery::{DiscoveredPeer, DiscoveryClient, DiscoveryEvent};
+use crate::core::discovery::{DiscoveredPeer, Discovery, DiscoveryEvent};
 
 type DNSServiceRef = *mut c_void;
 type DNSServiceFlags = u32;
@@ -276,10 +276,6 @@ unsafe extern "C" fn on_browse(
                     fullname: res.fullname,
                     platform,
                 };
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/zerog_debug.log") {
-                    use std::io::Write;
-                    let _ = writeln!(f, "[macOS DNS-SD discovered] {:?}", peer);
-                }
                 let _ = ctx.event_tx.try_send(DiscoveryEvent::Discovered(peer));
             }
         }
@@ -290,7 +286,7 @@ unsafe extern "C" fn on_browse(
             r_type.to_string_lossy().trim_end_matches('.'),
             r_dom.to_string_lossy().trim_end_matches('.'),
         );
-        if let Some(event) = DiscoveryClient::remove_interface_service(
+        if let Some(event) = Discovery::remove_interface_service(
             &mut ctx.known_peers,
             fn_guess,
             interface_index,

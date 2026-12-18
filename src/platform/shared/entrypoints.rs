@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::core::config;
-use crate::core::discovery::{DiscoveryClient, DiscoveryState, PeerInfo};
+use crate::core::discovery::{Discovery, DiscoveryState, PeerInfo};
 use crate::platform::{PeerEdge, RuntimeEngine};
 
 use super::discovery_helpers;
@@ -117,7 +117,7 @@ pub(crate) fn run_phase4_list(listen_port: u16) -> Result<()> {
     let deadline = Instant::now() + max_wait;
 
     // Create and start discovery client
-    let mut discovery = DiscoveryClient::new()?;
+    let mut discovery = Discovery::new()?;
     let mut rx = discovery.start(listen_port, None, None, None)?;
 
     // Create local state to track peers

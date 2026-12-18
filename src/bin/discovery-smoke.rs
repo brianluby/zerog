@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use zerog::core::policies::DISCOVERY_SERVICE_TYPE;
-use zerog::discovery::{DiscoveryClient, DiscoveryEvent};
+use zerog::discovery::{Discovery, DiscoveryEvent};
 use std::collections::HashMap;
 use std::env;
 use std::process;
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
     })
     .context("failed to install Ctrl+C handler")?;
 
-    let mut discovery = DiscoveryClient::new();
+    let mut discovery = Discovery::new();
     let mut rx = discovery
         .start(
             args.port,

@@ -7,11 +7,11 @@ use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::core::discovery::{DiscoveryClient, DiscoveryEvent, DiscoveryState, PeerInfo};
+use crate::core::discovery::{Discovery, DiscoveryEvent, DiscoveryState, PeerInfo};
 
 /// Waits for a peer to appear in the mDNS discovery client.
 ///
-/// Uses the new push-based DiscoveryClient API with background thread.
+/// Uses the new push-based Discovery API with background thread.
 /// Note: peer_id will be empty until the stream hello handshake completes.
 pub(crate) fn wait_for_peer(
     port: u16,
@@ -25,7 +25,7 @@ pub(crate) fn wait_for_peer(
     let local_peer_id = uuid::Uuid::new_v4().to_string();
 
     // Create and start discovery client
-    let mut discovery = DiscoveryClient::new()?;
+    let mut discovery = Discovery::new()?;
     let mut rx = discovery.start(port, None, Some(&local_peer_id), None)?;
 
     // Create local state to track peers
