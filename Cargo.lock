@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "gui"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "ctrlc",
@@ -6407,7 +6407,7 @@ dependencies = [
 
 [[package]]
 name = "zerog"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anyhow",
  "ashpd",
