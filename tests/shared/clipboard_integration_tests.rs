@@ -177,7 +177,7 @@ fn test_empty_clipboard_handling() -> Result<()> {
         // Peer A clears clipboard.
         pair.a.clipboard().clear_clipboard()?;
 
-        // Current behavior: Clearing clipboard is ignored by ClipboardSync (poll_clipboard returns on Ok(None)).
+        // Current behavior: Clearing clipboard is ignored by ClipboardSync (poll_tick returns on Ok(None)).
         // So B should still have "Initial".
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(

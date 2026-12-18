@@ -202,7 +202,19 @@ mod tests {
     use crate::core::events::{ClipboardSequence, Event};
     use crate::core::platform::traits::NetworkState;
     use crate::platform::linux::live_test;
-    use crate::platform::shared::clipboard::{ClipboardSync, compute_hash};
+    use crate::platform::shared::clipboard_sync::{
+        ClipboardAckMessage, ClipboardBackend, ClipboardManagerBackend, ClipboardSender,
+        ClipboardSync, ClipboardTextMessage, HandleAckTimeoutTimer, NetworkClipboardSender,
+        PeerIdentity, PollTiming, SequenceSource, TimestampSource,
+    };
+
+    fn compute_hash(text: &str) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
     use serial_test::serial;
     use std::time::Duration;
 
@@ -271,15 +283,27 @@ mod tests {
 
         let clipboard = WaylandClipboardManager::new().unwrap();
         let network = Arc::new(ClipboardNetwork::default());
+        let backend: Arc<dyn ClipboardBackend> = Arc::new(ClipboardManagerBackend::new(
+            clipboard.clone() as Arc<dyn ClipboardManager>,
+        ));
+        let sender: Arc<dyn ClipboardSender> = Arc::new(NetworkClipboardSender::new(
+            network.clone() as Arc<dyn NetworkState>,
+        ));
+        let sequence = Arc::new(ClipboardSequence::new());
         let sync = ClipboardSync::new(
-            clipboard.clone(),
-            network.clone(),
-            Arc::new(ClipboardSequence::new()),
-            tokio::runtime::Handle::current(),
-            Duration::from_millis(50),
-            Duration::from_millis(200),
+            backend,
+            sender,
+            sequence.clone() as Arc<dyn SequenceSource>,
+            sequence as Arc<dyn TimestampSource>,
+            Arc::new(HandleAckTimeoutTimer::new(
+                tokio::runtime::Handle::current(),
+            )),
+            PollTiming {
+                poll_interval: Duration::from_millis(50),
+                ack_timeout: Duration::from_millis(200),
+            },
+            true,
         );
-        sync.fsm().set_syncing();
 
         let local = "Linux → peer: café 世界\n";
         assert!(
@@ -289,7 +313,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        sync.poll_clipboard().await;
+        sync.poll_tick();
         let events = std::mem::take(&mut *network.events.lock().unwrap());
         let [
             Event::ClipboardText {
@@ -304,16 +328,22 @@ mod tests {
         };
         assert_eq!(content, local);
         assert_eq!(*content_hash, compute_hash(local));
-        sync.handle_received_ack(*sequence, *content_hash, "peer");
+        sync.on_clipboard_ack(
+            PeerIdentity::Known("peer".into()),
+            ClipboardAckMessage {
+                sequence: *sequence,
+                received_hash: *content_hash,
+            },
+        );
 
         let remote = "Peer → Linux: résumé 世界\n";
         let remote_timestamp = timestamp + 1;
-        sync.handle_received_clipboard_text(
-            remote.to_string(),
-            42,
-            compute_hash(remote),
-            remote_timestamp,
-        );
+        sync.on_clipboard_text(ClipboardTextMessage {
+            content: remote.to_string(),
+            sequence: 42,
+            content_hash: compute_hash(remote),
+            timestamp: remote_timestamp,
+        });
         let pasted = Command::new("wl-paste")
             .args(["--no-newline", "--type", "text"])
             .output()
@@ -325,16 +355,16 @@ mod tests {
             events.as_slice(),
             [Event::ClipboardAck { sequence: 42, .. }]
         ));
-        sync.poll_clipboard().await;
+        sync.poll_tick();
         assert!(network.events.lock().unwrap().is_empty());
 
-        sync.set_enabled(false);
-        sync.handle_received_clipboard_text(
-            "disabled".into(),
-            43,
-            compute_hash("disabled"),
-            remote_timestamp + 1,
-        );
+        sync.set_sharing(false);
+        sync.on_clipboard_text(ClipboardTextMessage {
+            content: "disabled".into(),
+            sequence: 43,
+            content_hash: compute_hash("disabled"),
+            timestamp: remote_timestamp + 1,
+        });
         assert_eq!(
             clipboard.get_clipboard_text().unwrap().as_deref(),
             Some(remote)
@@ -347,10 +377,10 @@ mod tests {
         clipboard
             .set_clipboard_text("local while disabled")
             .unwrap();
-        sync.poll_clipboard().await;
+        sync.poll_tick();
         assert!(network.events.lock().unwrap().is_empty());
-        sync.set_enabled(true);
-        sync.poll_clipboard().await;
+        sync.set_sharing(true);
+        sync.poll_tick();
         assert!(
             matches!(network.events.lock().unwrap().as_slice(), [Event::ClipboardText { content, .. }] if content == "local while disabled")
         );
