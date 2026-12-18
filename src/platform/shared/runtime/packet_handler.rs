@@ -663,10 +663,19 @@ fn handle_release_control(ctx: &ThreadContext, smoother: &mut MovementSmoother) 
     );
     let _ = ctx.injection.release_all_keys();
     if ctx.cursor.mode().is_remote_control() {
+        // recover() alone only resets the handoff phase; it leaves the mode,
+        // the suppress-local capture policy, and the 1x1 cursor clip in place,
+        // stranding this machine in RemoteControl with clicks swallowed.
         ctx.network.stop_outbound_input();
+        let recovery = ctx.cursor.last_edge_position();
+        let _ = ctx
+            .cursor
+            .transition_to_local_control(&*ctx.injection, recovery);
+        ctx.cursor.record_transition(ctx.network.mono_us());
+    } else {
+        ctx.cursor.recover();
     }
     smoother.deactivate();
-    ctx.cursor.recover();
 }
 
 fn send_take_control_ack(
@@ -897,6 +906,13 @@ fn handle_redirect_request(
         started_us: ctx.network.mono_us(),
     };
     if !ctx.cursor.begin_redirect(context) {
+        // The redirected TakeControl already went out; without a release the
+        // target accepts a cursor nobody drives and stays in ReceivingSession.
+        if let Err(error) =
+            ctx.network.send_packet_to(target_addr, vec![Event::ReleaseControl])
+        {
+            warn!(error = %error, peer_id = %target_peer_id, peer = %target_addr, "failed to release target peer after aborted redirect");
+        }
         ignore("runtime_busy");
         return;
     }

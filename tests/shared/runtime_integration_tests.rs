@@ -2284,3 +2284,45 @@ fn leaving_sending_mode_releases_all_keys() -> Result<()> {
         Ok(())
     })
 }
+
+/// BUG-001 regression: when the sender fails to enter RemoteControl after
+/// TakeControl was already accepted by the receiver, the sender must release
+/// the receiver instead of leaving it in a ReceivingSession nobody drives.
+#[test]
+#[serial]
+fn failed_remote_transition_releases_receiving_peer() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
+        let along_axis = 540;
+
+        pair.a.set_cursor_hidden_failure(true);
+        drive_to_edge(&pair.a, PeerEdge::Right, along_axis)?;
+
+        // A stays local because entering RemoteControl failed.
+        assert_mode_stays(&pair.a, TransferMode::LocalControl, Duration::from_millis(300))?;
+
+        // B accepted the handoff (warped to its entry point; that transition
+        // releases keys once), then must be released after A's failure: the
+        // ReleaseControl handler releases keys a second time. Count instead
+        // of clearing so a release landing before the warp is observed (the
+        // two packets are back-to-back) is not wiped out by the clear.
+        pair.b.wait_for_calls(
+            "receiver release after aborted handoff",
+            DEFAULT_WAIT_TIMEOUT,
+            |calls| {
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, InjectedCall::CursorWarped { .. }))
+                    .count()
+                    >= 1
+                    && calls
+                        .iter()
+                        .filter(|call| matches!(call, InjectedCall::AllKeysReleased))
+                        .count()
+                        >= 2
+            },
+        )?;
+
+        Ok(())
+    })
+}

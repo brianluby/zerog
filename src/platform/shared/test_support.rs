@@ -288,6 +288,7 @@ pub struct TestInjectionState {
     cursor_locked: AtomicBool,
     cursor_pos: Mutex<(i32, i32)>,
     fail_mouse_move: AtomicBool,
+    fail_cursor_hidden: AtomicBool,
     caps_lock: AtomicBool,
 }
 
@@ -331,6 +332,10 @@ impl TestInjectionState {
 
     pub fn set_mouse_move_failure(&self, failed: bool) {
         self.fail_mouse_move.store(failed, Ordering::SeqCst);
+    }
+
+    pub fn set_cursor_hidden_failure(&self, failed: bool) {
+        self.fail_cursor_hidden.store(failed, Ordering::SeqCst);
     }
 
     pub fn caps_lock_active(&self) -> bool {
@@ -421,6 +426,9 @@ impl EventInjection for TestInjection {
     }
 
     fn set_cursor_hidden(&self, hidden: bool) -> Result<()> {
+        if hidden && self.state.fail_cursor_hidden.load(Ordering::SeqCst) {
+            bail!("injected cursor hide failure");
+        }
         self.state.cursor_hidden.store(hidden, Ordering::SeqCst);
         self.state.push_call(InjectedCall::CursorHidden { hidden });
         Ok(())
@@ -1039,6 +1047,10 @@ impl TestPeer {
 
     pub fn set_mouse_move_failure(&self, failed: bool) {
         self.injection.set_mouse_move_failure(failed);
+    }
+
+    pub fn set_cursor_hidden_failure(&self, failed: bool) {
+        self.injection.set_cursor_hidden_failure(failed);
     }
 
     pub fn set_caps_lock_state(&self, active: bool) {

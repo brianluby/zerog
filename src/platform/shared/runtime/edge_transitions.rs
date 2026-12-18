@@ -183,6 +183,9 @@ fn begin_handoff(
     };
     if !ctx.cursor.begin_outbound(handoff.clone()) {
         warn!(peer = %contact.addr, request_seq, "ignored outbound handoff because cursor runtime is busy");
+        // TakeControl already went out; without a release the peer accepts a
+        // cursor nobody drives and stays in ReceivingSession.
+        release_peer(ctx, contact.addr);
         clear_outbound(ctx);
         return None;
     }
@@ -299,7 +302,16 @@ fn enter_remote_control(ctx: &ThreadContext, handoff: &HandoffContext) {
         "failed to enter remote control for handoff"
     );
     ctx.cursor.clear_handoff();
+    // TakeControl already went out and may have been accepted; release the
+    // peer so it does not wait in ReceivingSession for input that never comes.
+    release_peer(ctx, handoff.addr);
     clear_outbound(ctx);
+}
+
+fn release_peer(ctx: &ThreadContext, addr: std::net::SocketAddr) {
+    if let Err(error) = ctx.network.send_packet_to(addr, vec![Event::ReleaseControl]) {
+        warn!(error = %error, peer = %addr, "failed to release peer after aborted handoff");
+    }
 }
 
 fn clear_outbound(ctx: &ThreadContext) {
