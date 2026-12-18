@@ -10,13 +10,9 @@ run_in_vm() {
     local ssh_host="$1"
     echo "Syncing repo to ${ssh_host}..."
     ssh "${ssh_host}" "powershell -NoProfile -Command \"if (-not (Test-Path C:/zerog)) { New-Item -ItemType Directory C:/zerog | Out-Null }\""
-    if ssh "${ssh_host}" "powershell -NoProfile -Command \"if (Get-Command rsync -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }\""; then
-        rsync -az --delete --exclude target --exclude .git "${REPO_ROOT}/" "${ssh_host}:C:/zerog/"
-    else
-        tar -C "${REPO_ROOT}" --exclude='./target' --exclude='./gui/node_modules' --exclude='./gui/src-tauri/target' --exclude='./.git' -czf - . | ssh "${ssh_host}" "tar -xzf - -C C:/zerog"
-    fi
+    rsync -az --delete --exclude target --exclude .git "${REPO_ROOT}/" "${ssh_host}:C:/zerog/"
     echo "Running tests inside Windows VM..."
-    ssh "${ssh_host}" "cmd /c \"cd /d C:\\zerog && cargo test --test trace_replay_tests -q && cargo test --test runtime_integration_tests -q && cargo test --test clipboard_integration_tests -q\""
+    ssh "${ssh_host}" "cd C:/zerog && cargo test --test trace_replay_tests -q && cargo test --test runtime_integration_tests -q && cargo test --test clipboard_integration_tests -q"
 }
 
 run_compile_check() {
