@@ -1111,7 +1111,7 @@ async fn start_file_transfer(
     app_handle: tauri::AppHandle,
     paths: Vec<String>,
     target_peer_id: Option<String>,
-) -> Result<zerog::core::transfer::FileManifest, CommandError> {
+) -> Result<zerog::core::transfer::Manifest, CommandError> {
     if !zerog::core::config::load_license_status().is_pro() {
         return Err(CommandError {
             code: "feature_unavailable",
@@ -1161,7 +1161,7 @@ async fn accept_file_transfer(
         .ok_or_else(|| internal_error("transfer engine not running"))?;
     let target_dir = match save_path {
         Some(p) => std::path::PathBuf::from(p),
-        None => zerog::core::transfer::default_download_dir(),
+        None => zerog::core::transfer::DownloadFolder::resolve(),
     };
     sync.accept_transfer(&transfer_id, target_dir)
         .map_err(|e| custom_command_error(format!("failed to accept transfer: {e}")))
@@ -1482,25 +1482,15 @@ fn update_transfer_receiver(
 
 fn forward_transfer_event(app_handle: &tauri::AppHandle, event: TransferEvent) {
     match event {
-        TransferEvent::OfferReceived(manifest) => {
+        TransferEvent::Offer(manifest) => {
             let _ = app_handle.emit("file-transfer-offer", manifest);
         }
         TransferEvent::Progress(progress) => {
             let _ = app_handle.emit("file-transfer-progress", progress);
         }
-        TransferEvent::Complete {
-            transfer_id,
-            success,
-            error,
-            saved_path,
-        } => {
-            let payload = serde_json::json!({
-                "transfer_id": transfer_id,
-                "success": success,
-                "error": error,
-                "saved_path": saved_path,
-            });
-            let _ = app_handle.emit("file-transfer-complete", payload);
+        // Completion serializes with the same keys the GUI parses (§B3).
+        TransferEvent::Complete(completion) => {
+            let _ = app_handle.emit("file-transfer-complete", completion);
         }
     }
 }
@@ -1565,6 +1555,7 @@ fn forward_peer_update(app_handle: &tauri::AppHandle, update: PeerUpdate) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerog::core::transfer::Completion;
     use std::cell::{Cell, RefCell};
 
     #[test]
@@ -1572,12 +1563,12 @@ mod tests {
         let (sender, receiver) = tokio::sync::broadcast::channel(8);
         let mut receiver = Some(receiver);
         sender
-            .send(TransferEvent::Complete {
+            .send(TransferEvent::Complete(Completion {
                 transfer_id: "completed-transfer".to_string(),
                 success: true,
                 error: None,
                 saved_path: None,
-            })
+            }))
             .unwrap();
 
         update_transfer_receiver(&mut receiver, Some(sender.subscribe()));
@@ -1585,7 +1576,7 @@ mod tests {
 
         assert!(matches!(
             receiver.as_mut().unwrap().try_recv().unwrap(),
-            TransferEvent::Complete { transfer_id, .. } if transfer_id == "completed-transfer"
+            TransferEvent::Complete(completion) if completion.transfer_id == "completed-transfer"
         ));
     }
 
@@ -1593,12 +1584,12 @@ mod tests {
     fn transfer_subscription_switches_channels_across_restart_and_stop() {
         let (old_sender, old_receiver) = tokio::sync::broadcast::channel(8);
         let mut receiver = Some(old_receiver);
-        let old_event = TransferEvent::Complete {
+        let old_event = TransferEvent::Complete(Completion {
             transfer_id: "old-transfer".to_string(),
             success: true,
             error: None,
             saved_path: None,
-        };
+        });
         old_sender.send(old_event.clone()).unwrap();
 
         let (new_sender, new_receiver) = tokio::sync::broadcast::channel(8);
@@ -1606,17 +1597,17 @@ mod tests {
         assert_eq!(old_sender.receiver_count(), 0);
         assert!(old_sender.send(old_event).is_err());
 
-        let new_event = TransferEvent::Complete {
+        let new_event = TransferEvent::Complete(Completion {
             transfer_id: "new-transfer".to_string(),
             success: true,
             error: None,
             saved_path: None,
-        };
+        });
         new_sender.send(new_event.clone()).unwrap();
         update_transfer_receiver(&mut receiver, Some(new_sender.subscribe()));
         assert!(matches!(
             receiver.as_mut().unwrap().try_recv().unwrap(),
-            TransferEvent::Complete { transfer_id, .. } if transfer_id == "new-transfer"
+            TransferEvent::Complete(completion) if completion.transfer_id == "new-transfer"
         ));
 
         update_transfer_receiver(&mut receiver, None);
@@ -1627,7 +1618,7 @@ mod tests {
         new_sender.send(new_event).unwrap();
         assert!(matches!(
             receiver.as_mut().unwrap().try_recv().unwrap(),
-            TransferEvent::Complete { transfer_id, .. } if transfer_id == "new-transfer"
+            TransferEvent::Complete(completion) if completion.transfer_id == "new-transfer"
         ));
     }
 

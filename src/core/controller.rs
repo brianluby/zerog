@@ -549,7 +549,7 @@ mod tests {
     fn transfer_subscribers_release_old_engine_across_restart_and_stop() {
         with_temp_home(|| {
             with_tokio_runtime(|| {
-                use crate::core::transfer::{FileManifest, TransferEvent};
+                use crate::core::transfer::{Manifest, TransferEvent};
                 use crate::platform::shared::test_support::wait_until;
                 use std::net::UdpSocket;
                 use tokio::sync::broadcast::error::TryRecvError;
@@ -570,7 +570,7 @@ mod tests {
                     let mut receiver = controller.subscribe_to_transfer_updates().unwrap();
                     let sync = controller.transfer_sync().unwrap();
                     let old_sync = Arc::downgrade(&sync);
-                    let manifest = FileManifest {
+                    let manifest = Manifest {
                         transfer_id: format!("offer-{generation}"),
                         sender_peer_id: "sender".to_string(),
                         sender_name: "Sender".to_string(),
@@ -581,7 +581,7 @@ mod tests {
                     sync.handle_received_offer(manifest.clone());
                     assert!(matches!(
                         receiver.try_recv().unwrap(),
-                        TransferEvent::OfferReceived(received) if received == manifest
+                        TransferEvent::Offer(received) if received == manifest
                     ));
                     drop(sync);
 
