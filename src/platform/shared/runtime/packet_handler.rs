@@ -24,6 +24,9 @@ use super::motion::OutboundMotion;
 use super::process_network_event_internal;
 use super::smoother::MovementSmoother;
 use super::transport::is_input_event;
+use crate::platform::shared::clipboard_sync::{
+    ClipboardAckMessage, ClipboardTextMessage, PeerIdentity,
+};
 use crate::platform::shared::cursor_state::RedirectAck;
 
 struct IncomingHandoff {
@@ -209,7 +212,12 @@ fn handle_received_event(
             timestamp,
         } => {
             if let Some(sync) = ctx.clipboard_sync.as_ref() {
-                sync.handle_received_clipboard_text(content, sequence, content_hash, timestamp);
+                sync.on_clipboard_text(ClipboardTextMessage {
+                    content,
+                    sequence,
+                    content_hash,
+                    timestamp,
+                });
             }
         }
         Event::ClipboardAck {
@@ -219,11 +227,17 @@ fn handle_received_event(
             if let Some(sync) = ctx.clipboard_sync.as_ref() {
                 let peer_id = conn.peer_id();
                 let from = if peer_id.is_empty() {
-                    conn.addr().to_string()
+                    PeerIdentity::Address(conn.addr().to_string())
                 } else {
-                    peer_id
+                    PeerIdentity::Known(peer_id)
                 };
-                sync.handle_received_ack(sequence, received_hash, &from);
+                sync.on_clipboard_ack(
+                    from,
+                    ClipboardAckMessage {
+                        sequence,
+                        received_hash,
+                    },
+                );
             }
         }
         Event::ClipboardSyncRequest { request_id } => {
@@ -1020,7 +1034,7 @@ fn handle_disconnect_notification(
     smoother.deactivate();
     ctx.network.mark_disconnected(&peer_id, &peer_name, addr);
     if let Some(sync) = ctx.clipboard_sync.as_ref() {
-        sync.notify_peer_disconnected();
+        sync.on_peer_disconnect();
     }
     if let Some(sync) = ctx.transfer_sync.as_ref() {
         sync.notify_peer_disconnected(Some(&peer_id));
@@ -1043,7 +1057,7 @@ fn handle_unpair_notification(
     smoother.deactivate();
     ctx.network.mark_disconnected(&peer_id, &peer_name, addr);
     if let Some(sync) = ctx.clipboard_sync.as_ref() {
-        sync.notify_peer_disconnected();
+        sync.on_peer_disconnect();
     }
     if let Some(sync) = ctx.transfer_sync.as_ref() {
         sync.notify_peer_disconnected(Some(&peer_id));

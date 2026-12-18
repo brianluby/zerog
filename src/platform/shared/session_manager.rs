@@ -14,7 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::info;
 
-use super::clipboard_sync::ClipboardSync;
+use super::clipboard_sync::{
+    ClipboardBackend, ClipboardManagerBackend, ClipboardSender, ClipboardSync,
+    HandleAckTimeoutTimer, NetworkClipboardSender, PollTiming, SequenceSource, TimestampSource,
+};
 use crate::core::events::ClipboardSequence;
 use crate::core::platform::ThroughputMetrics;
 use crate::core::platform::traits::{ClipboardManager, NetworkState as NetworkStateTrait};
@@ -352,18 +355,28 @@ impl SessionManager {
         }
 
         let clipboard_sync = self.clipboard.as_ref().map(|cb| {
-            let sync = ClipboardSync::new(
-                Arc::clone(cb),
+            let backend: Arc<dyn ClipboardBackend> =
+                Arc::new(ClipboardManagerBackend::new(Arc::clone(cb)));
+            let sender: Arc<dyn ClipboardSender> = Arc::new(NetworkClipboardSender::new(
                 Arc::clone(&network) as Arc<dyn NetworkStateTrait>,
-                Arc::clone(&self.clipboard_sequence),
-                crate::platform::shared::tokio_runtime::global_runtime_handle(),
-                Duration::from_millis(config.clipboard_poll_interval_ms),
-                Duration::from_millis(config.clipboard_ack_timeout_ms),
-            );
-            if let Some(cfg) = &layout_config {
-                sync.set_enabled(cfg.share_clipboard);
-            }
-            sync
+            ));
+            ClipboardSync::new(
+                backend,
+                sender,
+                Arc::clone(&self.clipboard_sequence) as Arc<dyn SequenceSource>,
+                Arc::clone(&self.clipboard_sequence) as Arc<dyn TimestampSource>,
+                Arc::new(HandleAckTimeoutTimer::new(
+                    crate::platform::shared::tokio_runtime::global_runtime_handle(),
+                )),
+                PollTiming {
+                    poll_interval: Duration::from_millis(config.clipboard_poll_interval_ms),
+                    ack_timeout: Duration::from_millis(config.clipboard_ack_timeout_ms),
+                },
+                layout_config
+                    .as_ref()
+                    .map(|cfg| cfg.share_clipboard)
+                    .unwrap_or(true),
+            )
         });
         let clipboard_task = clipboard_sync.as_ref().map(|sync| sync.start());
         let transfer_sync = Some(Arc::new(crate::core::transfer::TransferSync::new(
@@ -651,7 +664,7 @@ impl crate::core::platform::SessionEngine for SessionManager {
             running.network.set_keep_mouse_alive(config.keep_mouse_alive);
             running.network.set_release_tap_key(config.release_tap_key);
             if let Some(sync) = running.clipboard_sync.as_ref() {
-                sync.set_enabled(config.share_clipboard);
+                sync.set_sharing(config.share_clipboard);
             }
         }
         let layout_update = self.layout_update_for_config(config, state.local_identity.as_ref());

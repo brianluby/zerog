@@ -102,7 +102,7 @@ pub(crate) fn run_timeout_check(
             recover_from_peer_loss(ctx, resolved_peer_id.as_deref(), addr, "connection_closed");
             smoother.deactivate();
             if let Some(sync) = ctx.clipboard_sync.as_ref() {
-                sync.notify_peer_disconnected();
+                sync.on_peer_disconnect();
             }
             if let Some(sync) = ctx.transfer_sync.as_ref() {
                 sync.notify_peer_disconnected(resolved_peer_id.as_deref());

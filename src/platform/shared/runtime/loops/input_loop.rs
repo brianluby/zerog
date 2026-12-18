@@ -815,7 +815,7 @@ fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now
             recover_from_peer_loss(ctx, peer_id.as_deref(), addr, "heartbeat_timeout");
             smoother.deactivate();
             if let Some(sync) = ctx.clipboard_sync.as_ref() {
-                sync.notify_peer_disconnected();
+                sync.on_peer_disconnect();
             }
             if let Some(sync) = ctx.transfer_sync.as_ref() {
                 sync.notify_peer_disconnected(peer_id.as_deref());
