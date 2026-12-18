@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use crate::core::layout::EdgeSpanBp;
 use crate::platform::{DisplayBounds, PeerEdge};
 
-use super::edge_detector::EdgeDetector;
+use super::edge_detector::EdgeDwell;
 use super::layout_state::{OutboundTarget, RuntimeContact};
 use super::topology::{DisplayTopology, clamp_to_display_union};
 
@@ -24,21 +24,21 @@ pub struct EdgeProbeSample {
 }
 
 pub struct EdgeProbe {
-    detector: EdgeDetector,
+    dwell: EdgeDwell,
     topology: DisplayTopology,
 }
 
 impl EdgeProbe {
     pub fn new(displays: Vec<DisplayBounds>) -> Self {
         Self {
-            detector: EdgeDetector::new(),
+            dwell: EdgeDwell::new(),
             topology: topology_from_displays(displays),
         }
     }
 
     pub fn update_displays(&mut self, displays: Vec<DisplayBounds>) {
         self.topology = topology_from_displays(displays);
-        self.detector = EdgeDetector::new();
+        self.dwell = EdgeDwell::new();
     }
 
     pub fn signature(&self) -> u64 {
@@ -81,7 +81,7 @@ impl EdgeProbe {
                 fallback: false,
             },
         });
-        let result = self.detector.check_outbound_target(detected, sample_us, 0);
+        let result = self.dwell.check(detected, sample_us, 0);
 
         EdgeProbeSample {
             at_edge: edge.is_some(),

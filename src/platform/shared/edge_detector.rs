@@ -1,168 +1,106 @@
-//! Edge detection state machine for cursor transitions.
+//! Edge dwell check for cursor transitions.
 //!
-//! This module provides the `EdgeDetector` type which encapsulates in-zone state
-//! and dwell timer for both outbound (LocalControl→RemoteControl) and return (RemoteControl→LocalControl)
-//! edge transitions.
-//!
-//! # Design
-//!
-//! The detector does NOT own topology or peer_edges — these are passed as parameters
-//! to each call. This avoids synchronization complexity and keeps EdgeDetector a pure
-//! state machine that can be wrapped in a Mutex for thread-safe access.
-//!
-//! # Dwell Timer
-//!
-//! Both outbound and return transitions require the cursor to dwell in the edge zone
-//! for `EDGE_BUFFER_TIMER_US` (5ms) before triggering. This prevents accidental
-//! transitions from quick cursor movements.
-
-#[cfg(test)]
-use crate::platform::{PeerEdge, VirtualCoords};
+//! Given one sample per call (detected target or none, sample time, outward
+//! push), remembers a single pending crossing and returns the target when
+//! either the accumulated outward push reaches `PUSH_THRESHOLD_PX` or the
+//! same target has been dwelled on for `DWELL_THRESHOLD_US`. Losing contact,
+//! changing target, or `forget()` discards the pending crossing entirely.
+//! Firing is one-shot per continuous contact: after firing, the same target
+//! stays silent until contact is lost, the target changes, or the check is
+//! forgotten. The caller owns topology, contact detection, push shaping, and
+//! the clock; this type owns none of them.
 
 use super::layout_state::OutboundTarget;
-#[cfg(test)]
-use super::topology::EDGE_BUFFER_PX;
 
-const EDGE_BUFFER_TIMER_US: u64 = 50_000;
-pub(crate) const OUTBOUND_PUSH_DISTANCE_PX: u32 = 4;
+pub(crate) const DWELL_THRESHOLD_US: u64 = 50_000;
+pub(crate) const PUSH_THRESHOLD_PX: u32 = 4;
 
-enum OutboundState {
-    Tracking {
+pub(crate) enum Pending {
+    None,
+    Waiting {
         target: OutboundTarget,
-        started_us: u64,
-        pushed_px: u32,
+        dwell_start_us: u64,
+        accumulated_push_px: u32,
     },
-    Triggered {
+    Fired {
         target: OutboundTarget,
     },
 }
 
-pub(crate) struct EdgeDetector {
-    outbound: Option<OutboundState>,
-    #[cfg(test)]
-    return_in_zone: bool,
-    #[cfg(test)]
-    return_dwell_started_us: Option<u64>,
+pub(crate) struct EdgeDwell {
+    pending: Pending,
 }
 
-impl EdgeDetector {
+impl EdgeDwell {
     pub(crate) fn new() -> Self {
         Self {
-            outbound: None,
-            #[cfg(test)]
-            return_in_zone: false,
-            #[cfg(test)]
-            return_dwell_started_us: None,
+            pending: Pending::None,
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.outbound = None;
-        #[cfg(test)]
-        {
-            self.return_in_zone = false;
-            self.return_dwell_started_us = None;
-        }
+    pub(crate) fn forget(&mut self) {
+        self.pending = Pending::None;
     }
 
-    pub(crate) fn check_outbound_target(
+    pub(crate) fn check(
         &mut self,
-        detected: Option<OutboundTarget>,
-        sample_us: u64,
-        outward_push_px: u32,
+        target: Option<OutboundTarget>,
+        sample_time_us: u64,
+        push_px: u32,
     ) -> Option<OutboundTarget> {
-        let Some(target) = detected else {
-            self.outbound = None;
+        let Some(target) = target else {
+            self.pending = Pending::None;
             return None;
         };
 
-        let same_target = match &self.outbound {
-            Some(OutboundState::Tracking { target: active, .. })
-            | Some(OutboundState::Triggered { target: active }) => active == &target,
-            None => false,
+        let same_target = match &self.pending {
+            Pending::Waiting {
+                target: active, ..
+            }
+            | Pending::Fired { target: active } => active == &target,
+            Pending::None => false,
         };
 
         if !same_target {
-            if outward_push_px >= OUTBOUND_PUSH_DISTANCE_PX {
-                self.outbound = Some(OutboundState::Triggered {
+            if push_px >= PUSH_THRESHOLD_PX {
+                self.pending = Pending::Fired {
                     target: target.clone(),
-                });
+                };
                 return Some(target);
             }
-
-            self.outbound = Some(OutboundState::Tracking {
+            self.pending = Pending::Waiting {
                 target,
-                started_us: sample_us,
-                pushed_px: outward_push_px,
-            });
+                dwell_start_us: sample_time_us,
+                accumulated_push_px: push_px,
+            };
             return None;
         }
 
-        let triggered = match self.outbound.as_mut() {
-            Some(OutboundState::Tracking {
-                target,
-                started_us,
-                pushed_px,
-            }) => {
-                *pushed_px = pushed_px.saturating_add(outward_push_px);
-                let dwell_elapsed = sample_us.saturating_sub(*started_us) >= EDGE_BUFFER_TIMER_US;
-                (*pushed_px >= OUTBOUND_PUSH_DISTANCE_PX || dwell_elapsed).then(|| target.clone())
+        let fired = match &mut self.pending {
+            Pending::Waiting {
+                accumulated_push_px,
+                dwell_start_us,
+                ..
+            } => {
+                *accumulated_push_px = accumulated_push_px.saturating_add(push_px);
+                *accumulated_push_px >= PUSH_THRESHOLD_PX
+                    || sample_time_us.saturating_sub(*dwell_start_us) >= DWELL_THRESHOLD_US
             }
-            Some(OutboundState::Triggered { .. }) | None => None,
+            Pending::Fired { .. } | Pending::None => false,
         };
 
-        if let Some(target) = triggered {
-            self.outbound = Some(OutboundState::Triggered {
+        if fired {
+            let Pending::Waiting { target, .. } = &self.pending else {
+                unreachable!("waiting was just matched");
+            };
+            let target = target.clone();
+            self.pending = Pending::Fired {
                 target: target.clone(),
-            });
+            };
             return Some(target);
         }
 
         None
-    }
-
-    #[cfg(test)]
-    pub(crate) fn check_return_edge(
-        &mut self,
-        virtual_cursor: VirtualCoords,
-        sample_us: u64,
-        active_edge: PeerEdge,
-    ) -> bool {
-        let past_return_edge = match active_edge {
-            PeerEdge::Right => virtual_cursor.x < -(EDGE_BUFFER_PX as i32),
-            PeerEdge::Left => virtual_cursor.x > EDGE_BUFFER_PX as i32,
-            PeerEdge::Top => virtual_cursor.y > EDGE_BUFFER_PX as i32,
-            PeerEdge::Bottom => virtual_cursor.y < -(EDGE_BUFFER_PX as i32),
-        };
-
-        match (past_return_edge, self.return_in_zone) {
-            (false, true) => {
-                self.return_in_zone = false;
-                self.return_dwell_started_us = None;
-                false
-            }
-            (true, false) => {
-                self.return_in_zone = true;
-                self.return_dwell_started_us = Some(sample_us);
-                false
-            }
-            (true, true) => {
-                if let Some(start) = self.return_dwell_started_us {
-                    if sample_us >= start && sample_us - start >= EDGE_BUFFER_TIMER_US {
-                        self.return_dwell_started_us = None;
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-}
-
-impl Default for EdgeDetector {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -170,10 +108,10 @@ impl Default for EdgeDetector {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    use super::EdgeDetector;
+    use super::EdgeDwell;
     use crate::core::layout::EdgeSpanBp;
+    use crate::platform::PeerEdge;
     use crate::platform::shared::layout_state::{OutboundTarget, RuntimeContact};
-    use crate::platform::{PeerEdge, VirtualCoords};
 
     fn test_addr() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 12345)
@@ -206,221 +144,126 @@ mod tests {
 
     #[test]
     fn outbound_dwell_elapsed_after_timeout() {
-        let mut detector = EdgeDetector::new();
+        let mut dwell = EdgeDwell::new();
         let expected = target(PeerEdge::Right, test_addr());
 
         assert!(
-            detector
-                .check_outbound_target(Some(expected.clone()), 0, 0)
-                .is_none(),
+            dwell.check(Some(expected.clone()), 0, 0).is_none(),
             "first call should return None (timer started)"
         );
-
         assert!(
-            detector
-                .check_outbound_target(Some(expected.clone()), 40_000, 0)
-                .is_none(),
+            dwell.check(Some(expected.clone()), 40_000, 0).is_none(),
             "call before timeout should return None"
         );
-
-        let result = detector.check_outbound_target(Some(expected.clone()), 50_000, 0);
-        assert_eq!(result, Some(expected));
+        assert_eq!(dwell.check(Some(expected.clone()), 50_000, 0), Some(expected));
     }
 
     #[test]
     fn outbound_immediate_transition_on_directed_push() {
-        let mut detector = EdgeDetector::new();
+        let mut dwell = EdgeDwell::new();
         let expected = target(PeerEdge::Right, test_addr());
 
-        let result = detector.check_outbound_target(Some(expected.clone()), 0, 4);
-        assert_eq!(result, Some(expected));
+        assert_eq!(dwell.check(Some(expected.clone()), 0, 4), Some(expected));
     }
 
     #[test]
     fn outbound_accumulates_small_outward_moves() {
-        let mut detector = EdgeDetector::new();
+        let mut dwell = EdgeDwell::new();
         let expected = target(PeerEdge::Right, test_addr());
 
         for sample_us in [0, 1_000, 2_000] {
-            assert!(
-                detector
-                    .check_outbound_target(Some(expected.clone()), sample_us, 1)
-                    .is_none()
-            );
+            assert!(dwell.check(Some(expected.clone()), sample_us, 1).is_none());
         }
-
-        let result = detector.check_outbound_target(Some(expected.clone()), 3_000, 1);
-        assert_eq!(result, Some(expected));
+        assert_eq!(dwell.check(Some(expected.clone()), 3_000, 1), Some(expected));
     }
 
     #[test]
     fn outbound_dwell_reset_on_exit() {
-        let mut detector = EdgeDetector::new();
+        let mut dwell = EdgeDwell::new();
         let expected = target(PeerEdge::Right, test_addr());
 
+        assert!(dwell.check(Some(expected.clone()), 0, 0).is_none());
+        assert!(dwell.check(None, 10_000, 0).is_none());
         assert!(
-            detector
-                .check_outbound_target(Some(expected.clone()), 0, 0)
-                .is_none()
-        );
-
-        let result = detector.check_outbound_target(None, 10_000, 0);
-        assert!(result.is_none());
-
-        assert!(
-            detector
-                .check_outbound_target(Some(expected.clone()), 20_000, 0)
-                .is_none(),
+            dwell.check(Some(expected.clone()), 20_000, 0).is_none(),
             "re-entering zone should start fresh timer"
         );
-
-        let result = detector.check_outbound_target(Some(expected.clone()), 70_000, 0);
-        assert_eq!(result, Some(expected));
+        assert_eq!(
+            dwell.check(Some(expected.clone()), 70_000, 0),
+            Some(expected)
+        );
     }
 
     #[test]
     fn outbound_resets_when_target_changes() {
-        let mut detector = EdgeDetector::new();
+        let mut dwell = EdgeDwell::new();
         let first = target(PeerEdge::Left, test_addr());
         let second = target(
             PeerEdge::Left,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101)), 12345),
         );
 
+        assert!(dwell.check(Some(first), 0, 0).is_none());
         assert!(
-            detector
-                .check_outbound_target(Some(first.clone()), 0, 0)
-                .is_none(),
-            "first target should start dwell timer"
-        );
-
-        assert!(
-            detector
-                .check_outbound_target(Some(second.clone()), 50_000, 0)
-                .is_none(),
+            dwell.check(Some(second.clone()), 50_000, 0).is_none(),
             "switching target should reset dwell timer"
         );
-
-        let result = detector.check_outbound_target(Some(second.clone()), 100_000, 0);
-        assert_eq!(result, Some(second));
+        assert_eq!(dwell.check(Some(second.clone()), 100_000, 0), Some(second));
     }
 
     #[test]
     fn outbound_timestamp_drift_backward() {
-        let mut detector = EdgeDetector::new();
+        let mut dwell = EdgeDwell::new();
         let expected = target(PeerEdge::Right, test_addr());
 
+        assert!(dwell.check(Some(expected.clone()), 200_000, 0).is_none());
         assert!(
-            detector
-                .check_outbound_target(Some(expected.clone()), 200_000, 0)
-                .is_none()
-        );
-
-        assert!(
-            detector
-                .check_outbound_target(Some(expected.clone()), 190_000, 0)
-                .is_none(),
+            dwell.check(Some(expected.clone()), 190_000, 0).is_none(),
             "timestamp going backward should not trigger"
         );
-
-        let result = detector.check_outbound_target(Some(expected.clone()), 250_000, 0);
-        assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn return_edge_triggers_after_dwell() {
-        let mut detector = EdgeDetector::new();
-
-        let past_right = VirtualCoords::new(-7, 100);
-
-        assert!(
-            !detector.check_return_edge(past_right, 0, PeerEdge::Right),
-            "first call should return false (timer started)"
-        );
-
-        assert!(
-            !detector.check_return_edge(past_right, 40_000, PeerEdge::Right),
-            "call before timeout should return false"
-        );
-
-        assert!(
-            detector.check_return_edge(past_right, 50_000, PeerEdge::Right),
-            "call after timeout should return true"
+        assert_eq!(
+            dwell.check(Some(expected.clone()), 250_000, 0),
+            Some(expected)
         );
     }
 
     #[test]
-    fn return_edge_resets_on_reentry() {
-        let mut detector = EdgeDetector::new();
+    fn fired_target_stays_silent_until_contact_ends() {
+        let mut dwell = EdgeDwell::new();
+        let expected = target(PeerEdge::Right, test_addr());
 
-        let past_right = VirtualCoords::new(-7, 100);
-        let in_bounds = VirtualCoords::new(10, 100);
-
-        assert!(!detector.check_return_edge(past_right, 0, PeerEdge::Right));
-
+        assert_eq!(dwell.check(Some(expected.clone()), 0, 4), Some(expected.clone()));
         assert!(
-            !detector.check_return_edge(in_bounds, 10_000, PeerEdge::Right),
-            "returning to bounds should reset state"
+            dwell.check(Some(expected.clone()), 80_000, 4).is_none(),
+            "same target after firing should stay silent"
         );
-
+        assert!(dwell.check(None, 90_000, 0).is_none());
         assert!(
-            !detector.check_return_edge(past_right, 20_000, PeerEdge::Right),
-            "re-entering return zone should start fresh timer"
+            dwell.check(Some(expected.clone()), 100_000, 0).is_none(),
+            "re-entry after exit should start a fresh dwell"
         );
-
-        assert!(
-            detector.check_return_edge(past_right, 70_000, PeerEdge::Right),
-            "should trigger after fresh dwell period"
+        assert_eq!(
+            dwell.check(Some(expected.clone()), 150_000, 0),
+            Some(expected)
         );
     }
 
     #[test]
-    fn return_edge_directions() {
-        let mut detector = EdgeDetector::new();
+    fn forget_clears_pending() {
+        let mut dwell = EdgeDwell::new();
+        let expected = target(PeerEdge::Right, test_addr());
 
-        let past_left = VirtualCoords::new(7, 100);
-        assert!(!detector.check_return_edge(past_left, 0, PeerEdge::Left));
-        assert!(detector.check_return_edge(past_left, 50_000, PeerEdge::Left));
-
-        let mut detector = EdgeDetector::new();
-        let past_top = VirtualCoords::new(100, 7);
-        assert!(!detector.check_return_edge(past_top, 0, PeerEdge::Top));
-        assert!(detector.check_return_edge(past_top, 50_000, PeerEdge::Top));
-
-        let mut detector = EdgeDetector::new();
-        let past_bottom = VirtualCoords::new(100, -7);
-        assert!(!detector.check_return_edge(past_bottom, 0, PeerEdge::Bottom));
-        assert!(detector.check_return_edge(past_bottom, 50_000, PeerEdge::Bottom));
-    }
-
-    #[test]
-    fn reset_clears_both_states() {
-        let mut detector = EdgeDetector::new();
-        let target = target(PeerEdge::Right, test_addr());
+        assert!(dwell.check(Some(expected.clone()), 0, 3).is_none());
+        dwell.forget();
 
         assert!(
-            detector
-                .check_outbound_target(Some(target.clone()), 0, 0)
-                .is_none()
+            dwell.check(Some(expected.clone()), 0, 0).is_none(),
+            "after forget, outbound should start fresh"
         );
-        assert!(!detector.check_return_edge(VirtualCoords::new(-7, 100), 0, PeerEdge::Right));
-
-        detector.reset();
-
-        assert!(
-            detector
-                .check_outbound_target(Some(target.clone()), 0, 0)
-                .is_none(),
-            "after reset, outbound should start fresh"
+        assert!(dwell.check(Some(expected.clone()), 40_000, 0).is_none());
+        assert_eq!(
+            dwell.check(Some(expected.clone()), 50_000, 0),
+            Some(expected)
         );
-
-        let result = detector.check_outbound_target(Some(target.clone()), 40_000, 0);
-        assert!(
-            result.is_none(),
-            "after reset, 40ms dwell should not trigger (timer started at 0)"
-        );
-
-        let result = detector.check_outbound_target(Some(target.clone()), 50_000, 0);
-        assert_eq!(result, Some(target));
     }
 }

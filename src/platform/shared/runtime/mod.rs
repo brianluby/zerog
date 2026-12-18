@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info};
 
 use super::cursor_state::CursorState;
-use super::edge_detector::EdgeDetector;
+use super::edge_detector::EdgeDwell;
 use super::layout_state::LayoutState;
 use super::transition::TransitionState;
 use crate::events::LayoutUpdateEvent;
@@ -52,7 +52,7 @@ pub(crate) struct RuntimeDependencies {
     pub(crate) layout_updates: mpsc::Sender<LayoutUpdateEvent>,
     pub(crate) clipboard_sync: Option<Arc<ClipboardSync>>,
     pub(crate) transfer_sync: Option<Arc<crate::core::transfer::TransferSync>>,
-    pub(crate) edge_detector: Mutex<EdgeDetector>,
+    pub(crate) edge_dwell: Mutex<EdgeDwell>,
 }
 
 pub(crate) struct ThreadContext {
@@ -142,7 +142,7 @@ impl Runtime {
                 layout_updates: layout_updates.clone(),
                 clipboard_sync,
                 transfer_sync,
-                edge_detector: Mutex::new(EdgeDetector::new()),
+                edge_dwell: Mutex::new(EdgeDwell::new()),
             };
             let ctx = ThreadContext {
                 dependencies,

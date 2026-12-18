@@ -171,10 +171,10 @@ pub(crate) fn recover_from_peer_loss(
         ctx.cursor.take_pending_handoff_for_peer(peer_id, addr);
     ctx.network.stop_outbound_input();
     ctx.cursor.clear_pressed_buttons();
-    ctx.edge_detector
+    ctx.edge_dwell
         .lock()
-        .expect("edge_detector lock poisoned")
-        .reset();
+        .expect("edge_dwell lock poisoned")
+        .forget();
     let (recovery, recovery_source) = if was_remote {
         pending_handoff
             .as_ref()

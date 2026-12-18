@@ -547,10 +547,10 @@ fn process_local_event(
     if let CapturedInputEvent::MouseButton { button, pressed } = event {
         ctx.cursor.set_button_state(button, pressed);
         if pressed {
-            ctx.edge_detector
+            ctx.edge_dwell
                 .lock()
-                .expect("edge_detector lock poisoned")
-                .reset();
+                .expect("edge_dwell lock poisoned")
+                .forget();
         }
     }
 
@@ -699,10 +699,10 @@ pub(crate) fn perform_emergency_unlock(ctx: &ThreadContext) {
     );
     ctx.network.stop_outbound_input();
     ctx.cursor.clear_pressed_buttons();
-    ctx.edge_detector
+    ctx.edge_dwell
         .lock()
-        .expect("edge_detector lock poisoned")
-        .reset();
+        .expect("edge_dwell lock poisoned")
+        .forget();
     let (recovery, recovery_source) = runtime_recovery
         .map(|position| (Some(position), "runtime_source"))
         .or_else(|| {

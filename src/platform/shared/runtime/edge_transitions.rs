@@ -125,13 +125,13 @@ fn confirm_outbound_target(
     sample_us: u64,
 ) -> Option<OutboundTarget> {
     let (detected, outward_push_px) = detect_outbound_target(ctx, topology, position, movement);
-    let mut detector = ctx
-        .edge_detector
+    let mut dwell = ctx
+        .edge_dwell
         .lock()
-        .expect("edge_detector lock poisoned");
-    let target = detector.check_outbound_target(detected, sample_us, outward_push_px);
+        .expect("edge_dwell lock poisoned");
+    let target = dwell.check(detected, sample_us, outward_push_px);
     if target.is_some() {
-        detector.reset();
+        dwell.forget();
     }
     target
 }
@@ -400,7 +400,7 @@ fn detect_outbound_target(
 #[cfg(test)]
 mod tests {
     use super::{edge_directional_weight, outward_push_distance};
-    use crate::platform::shared::edge_detector::OUTBOUND_PUSH_DISTANCE_PX;
+    use crate::platform::shared::edge_detector::PUSH_THRESHOLD_PX;
     use crate::platform::PeerEdge;
 
     #[test]
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn outbound_push_distance_exceeds_threshold_for_self_healing_boundary_crossing() {
-        assert!(outward_push_distance(PeerEdge::Right, 5, 0) >= OUTBOUND_PUSH_DISTANCE_PX);
-        assert!(outward_push_distance(PeerEdge::Right, 2, 0) < OUTBOUND_PUSH_DISTANCE_PX);
+        assert!(outward_push_distance(PeerEdge::Right, 5, 0) >= PUSH_THRESHOLD_PX);
+        assert!(outward_push_distance(PeerEdge::Right, 2, 0) < PUSH_THRESHOLD_PX);
     }
 }
