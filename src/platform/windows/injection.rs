@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use crate::platform::{DisplayManager, EventInjection};
 
 use super::display::{WindowsDisplayManager, virtual_rect_from_metrics};
+use super::forced_cursor::ForcedCursor;
 use super::marker::local_mouse_marker;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -52,11 +53,16 @@ pub(crate) struct WindowsEventInjection {
     modifier_state: AtomicU16,
     /// Tracks currently pressed mouse buttons (bitmask).
     pressed_buttons: AtomicU8,
+    /// Shows the pointer while a peer drives a PC with no mouse attached.
+    /// Only the in-session app owns this; the input service leaves it alone.
+    forced_cursor: Option<ForcedCursor>,
 }
 
 impl WindowsEventInjection {
     pub(crate) fn new() -> Self {
-        Self::with_marker(local_mouse_marker())
+        let mut injection = Self::with_marker(local_mouse_marker());
+        injection.forced_cursor = Some(ForcedCursor::new());
+        injection
     }
 
     pub(crate) fn with_marker(marker: usize) -> Self {
@@ -81,6 +87,14 @@ impl WindowsEventInjection {
             cursor_hidden: AtomicBool::new(false),
             modifier_state: AtomicU16::new(0),
             pressed_buttons: AtomicU8::new(0),
+            forced_cursor: None,
+        }
+    }
+
+    /// Called before every injected pointer move, since a peer is driving.
+    fn show_pointer_if_no_mouse(&self) {
+        if let Some(forced_cursor) = &self.forced_cursor {
+            forced_cursor.show_if_no_mouse();
         }
     }
 
@@ -139,6 +153,7 @@ impl WindowsEventInjection {
 impl EventInjection for WindowsEventInjection {
     fn inject_mouse_move(&self, x: i32, y: i32) -> Result<()> {
         let (dx, dy) = self.normalized_absolute_coords(x, y)?;
+        self.show_pointer_if_no_mouse();
 
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -158,6 +173,7 @@ impl EventInjection for WindowsEventInjection {
     }
 
     fn inject_mouse_move_relative(&self, dx: i32, dy: i32) -> Result<()> {
+        self.show_pointer_if_no_mouse();
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -360,6 +376,12 @@ impl EventInjection for WindowsEventInjection {
             if (pressed_buttons & (1 << button)) != 0 {
                 let _ = self.inject_mouse_button(button, false);
             }
+        }
+
+        // Every way a peer's session ends calls this, so the peer's pointer
+        // no longer needs forcing on.
+        if let Some(forced_cursor) = &self.forced_cursor {
+            forced_cursor.restore();
         }
 
         Ok(())

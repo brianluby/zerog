@@ -12,6 +12,7 @@ use tracing::info;
 pub(crate) mod capture;
 pub(crate) mod clipboard;
 pub(crate) mod display;
+pub(crate) mod forced_cursor;
 pub(crate) mod injection;
 pub(crate) mod marker;
 pub(crate) mod permission;
