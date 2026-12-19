@@ -7,18 +7,78 @@ use tracing::{debug, info, trace, warn};
 
 use super::super::layout_state::OutboundTarget;
 use super::super::topology::{
-    DisplayTopology, clamp_to_display_union, edge_position_bp_from_bounds, is_within_edge_buffer,
+    DisplayTopology, edge_position_bp_from_bounds, is_within_edge_buffer,
 };
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::ThreadContext;
 use super::cursor_runtime::HandoffRequest;
+use crate::platform::shared::cursor_state::ModePhase;
+use crate::platform::shared::edge_detector::EdgeDwell;
 use crate::platform::shared::transition::HandoffContext;
 
 pub(crate) const TRANSITION_COOLDOWN_US: u64 = 100_000;
 
+/// Owns the pending edge-dwell check and the redirect-request spacing clock.
+/// Built fresh (empty dwell) at session start; both pieces of state are read
+/// only by the crossing handlers in this module.
+pub(crate) struct CrossingGate {
+    dwell: Mutex<EdgeDwell>,
+    last_redirect_us: AtomicU64,
+    mode_phase: Arc<ModePhase>,
+}
+
+impl CrossingGate {
+    pub(crate) fn new(mode_phase: Arc<ModePhase>) -> Self {
+        Self {
+            dwell: Mutex::new(EdgeDwell::new()),
+            last_redirect_us: AtomicU64::new(0),
+            mode_phase,
+        }
+    }
+
+    /// Pushes one sample through the dwell check; a fired target is forgotten
+    /// immediately so the same contact cannot fire twice.
+    pub(crate) fn check(
+        &self,
+        detected: Option<OutboundTarget>,
+        sample_us: u64,
+        outward_push_px: u32,
+    ) -> Option<OutboundTarget> {
+        let mut dwell = self.dwell.lock().expect("edge_dwell lock poisoned");
+        let target = dwell.check(detected, sample_us, outward_push_px);
+        if target.is_some() {
+            dwell.forget();
+        }
+        target
+    }
+
+    pub(crate) fn forget(&self) {
+        self.dwell.lock().expect("edge_dwell lock poisoned").forget();
+    }
+
+    /// True at most once per `min_interval_us` (redirect retry spacing).
+    pub(crate) fn try_mark_redirect(&self, now_us: u64, min_interval_us: u64) -> bool {
+        let last = self.last_redirect_us.load(Ordering::Relaxed);
+        if last != 0 && now_us.saturating_sub(last) < min_interval_us {
+            return false;
+        }
+        self.last_redirect_us
+            .compare_exchange(last, now_us.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    pub(crate) fn may_begin_outbound(&self) -> bool {
+        self.mode_phase.can_begin_outbound()
+    }
+}
+
 pub(crate) fn handle_local_mouse_move(ctx: &ThreadContext, x: i32, y: i32, dx: i32, dy: i32) {
     let sample_us = ctx.network.mono_us();
     if let Err(err) = ctx
-        .transition
+        .extent
         .refresh_topology_if_due(&*ctx.display, sample_us)
     {
         debug!(error = %err, "failed to refresh display topology");
@@ -35,14 +95,14 @@ pub(crate) fn handle_owner_cursor_position(
     dy: i32,
     return_motion: Option<MotionCheckpoint>,
 ) {
-    let topology = match ctx.transition.topology_snapshot() {
+    let topology = match ctx.extent.topology_snapshot() {
         Ok(topology) => topology,
         Err(err) => {
             debug!(error = %err, "failed to read display topology");
             return;
         }
     };
-    let mode = ctx.cursor.mode();
+    let mode = ctx.mode_phase.mode();
 
     trace!(?mode, x, y, dx, dy, "mouse move");
 
@@ -61,13 +121,13 @@ fn handle_owner_mouse_move(
     dy: i32,
     return_motion: Option<MotionCheckpoint>,
 ) {
-    let last_transition = ctx.cursor.last_transition_us();
+    let last_transition = ctx.mode_phase.last_transition_us();
     if last_transition > 0 && sample_us.saturating_sub(last_transition) < TRANSITION_COOLDOWN_US {
         return;
     }
-    let (local_x, local_y) = clamp_to_display_union(local_x, local_y, topology);
+    let (local_x, local_y) = ctx.extent.clamp_to_union((local_x, local_y));
     let source_position = (local_x, local_y);
-    if ctx.cursor.has_pressed_buttons() {
+    if ctx.mode_phase.any_button_held() {
         return;
     }
     let Some(target) = confirm_outbound_target(ctx, topology, source_position, (dx, dy), sample_us)
@@ -80,7 +140,7 @@ fn handle_owner_mouse_move(
     // the cursor on, since the driver's input would otherwise keep arriving
     // here after this machine stopped owning the cursor.
     if return_motion.is_some() {
-        let Some((driver_peer_id, driver_addr, motion_session_id)) = ctx.cursor.receiving_session()
+        let Some((driver_peer_id, driver_addr, motion_session_id)) = ctx.mode_phase.receiving_session()
         else {
             return;
         };
@@ -99,7 +159,7 @@ fn handle_owner_mouse_move(
     }
 
     let addr = target.contact.addr;
-    if !ctx.cursor.can_begin_outbound() {
+    if !ctx.crossing.may_begin_outbound() {
         debug!(peer = %addr, "ignored outbound handoff because cursor runtime is busy");
         return;
     }
@@ -125,15 +185,7 @@ fn confirm_outbound_target(
     sample_us: u64,
 ) -> Option<OutboundTarget> {
     let (detected, outward_push_px) = detect_outbound_target(ctx, topology, position, movement);
-    let mut dwell = ctx
-        .edge_dwell
-        .lock()
-        .expect("edge_dwell lock poisoned");
-    let target = dwell.check(detected, sample_us, outward_push_px);
-    if target.is_some() {
-        dwell.forget();
-    }
-    target
+    ctx.crossing.check(detected, sample_us, outward_push_px)
 }
 
 fn begin_handoff(
@@ -152,8 +204,8 @@ fn begin_handoff(
         source_position.0,
         source_position.1,
     );
-    let receiver_position_bp = map_position_bp(edge_bp, contact.local, contact.remote);
-    let motion_session_id = ctx.network.next_motion_session_id();
+    let receiver_position_bp = ctx.contacts.receiver_edge_bp(&contact.peer_id, edge_bp).unwrap_or_else(|| map_position_bp(edge_bp, contact.local, contact.remote));
+    let motion_session_id = ctx.network.motion_sessions().issue();
     ctx.network
         .start_outbound_input(contact.addr, motion_session_id);
 
@@ -181,7 +233,7 @@ fn begin_handoff(
         source_position,
         started_us: sample_us,
     };
-    if !ctx.cursor.begin_outbound(handoff.clone()) {
+    if !ctx.mode_phase.claim_awaiting_ack(handoff.clone()) {
         warn!(peer = %contact.addr, request_seq, "ignored outbound handoff because cursor runtime is busy");
         // TakeControl already went out; without a release the peer accepts a
         // cursor nobody drives and stays in ReceivingSession.
@@ -191,14 +243,14 @@ fn begin_handoff(
     }
 
     debug!(
-        ownership = ?ctx.cursor.mode(),
-        phase = ctx.cursor.phase_name(),
+        ownership = ?ctx.mode_phase.mode(),
+        phase = ctx.mode_phase.phase_name(),
         peer = %contact.addr,
         request_seq,
         "cursor runtime started outbound handoff"
     );
     info!(
-        domain = "runtime.transition",
+        domain = "runtime.extent",
         transition_key = "handoff_started",
         handoff_id = motion_session_id,
         phase = "AwaitingAck",
@@ -236,10 +288,7 @@ fn request_redirect(
     driver_addr: std::net::SocketAddr,
     motion_session_id: u64,
 ) {
-    if !ctx
-        .cursor
-        .try_mark_redirect_request(sample_us, REDIRECT_RETRY_US)
-    {
+    if !ctx.crossing.try_mark_redirect(sample_us, REDIRECT_RETRY_US) {
         return;
     }
     let contact = &target.contact;
@@ -250,7 +299,7 @@ fn request_redirect(
         source_position.0,
         source_position.1,
     );
-    let receiver_position_bp = map_position_bp(edge_bp, contact.local, contact.remote);
+    let receiver_position_bp = ctx.contacts.receiver_edge_bp(&contact.peer_id, edge_bp).unwrap_or_else(|| map_position_bp(edge_bp, contact.local, contact.remote));
     let request = Event::RedirectControl {
         target_peer_id: contact.peer_id.clone(),
         edge,
@@ -262,7 +311,7 @@ fn request_redirect(
         return;
     }
     info!(
-        domain = "runtime.transition",
+        domain = "runtime.extent",
         transition_key = "redirect_requested",
         handoff_id = motion_session_id,
         target_peer_id = %contact.peer_id,
@@ -274,11 +323,11 @@ fn request_redirect(
 }
 
 fn enter_remote_control(ctx: &ThreadContext, handoff: &HandoffContext) {
-    let transition_result = ctx.cursor.transition_to_remote_control(&*ctx.injection);
+    let transition_result = ctx.mode_phase.enter_remote(&*ctx.injection);
     if transition_result.is_ok() {
-        ctx.cursor.record_transition(handoff.started_us);
+        ctx.mode_phase.record_transition(handoff.started_us);
         info!(
-            domain = "runtime.transition",
+            domain = "runtime.extent",
             transition_key = "mode_change",
             handoff_id = handoff.motion_session_id,
             from_mode = "LocalControl",
@@ -291,7 +340,7 @@ fn enter_remote_control(ctx: &ThreadContext, handoff: &HandoffContext) {
     }
 
     warn!(
-        domain = "runtime.transition",
+        domain = "runtime.extent",
         transition_key = "handoff_failed",
         handoff_id = handoff.motion_session_id,
         phase = "Idle",
@@ -301,7 +350,7 @@ fn enter_remote_control(ctx: &ThreadContext, handoff: &HandoffContext) {
         edge = ?handoff.edge,
         "failed to enter remote control for handoff"
     );
-    ctx.cursor.clear_handoff();
+    ctx.mode_phase.clear_phase();
     // TakeControl already went out and may have been accepted; release the
     // peer so it does not wait in ReceivingSession for input that never comes.
     release_peer(ctx, handoff.addr);
@@ -368,7 +417,7 @@ fn detect_outbound_target(
 
         let position_bp =
             edge_position_bp_from_bounds(edge, topology.virtual_bounds, local_x, local_y);
-        let Some(contact) = ctx.layout.contact_for_position(edge, position_bp) else {
+        let Some(contact) = ctx.contacts.contact_for_position(edge, position_bp) else {
             continue;
         };
         if ctx.network.is_peer_timed_out(contact.addr) {
@@ -445,6 +494,23 @@ mod tests {
         assert_eq!(outward_push_distance(PeerEdge::Right, -5, 0), 0);
         // Scrolling horizontally along top edge
         assert_eq!(outward_push_distance(PeerEdge::Top, 12, -1), 0);
+    }
+
+    #[test]
+    fn redirect_requests_are_rate_limited_by_the_gate() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU8;
+
+        use crate::platform::TransferMode;
+        use crate::platform::shared::cursor_state::ModePhase;
+
+        let gate = super::CrossingGate::new(Arc::new(ModePhase::new(Arc::new(AtomicU8::new(
+            TransferMode::LocalControl as u8,
+        )))));
+
+        assert!(gate.try_mark_redirect(1_000, 500));
+        assert!(!gate.try_mark_redirect(1_400, 500));
+        assert!(gate.try_mark_redirect(1_500, 500));
     }
 
     #[test]

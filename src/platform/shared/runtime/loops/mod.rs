@@ -3,7 +3,7 @@
 //! This module provides the loop implementations that run in worker threads.
 //! These functions use `ThreadContext` which is defined in the parent module.
 
-pub(crate) use super::motion::OutboundMotion;
+pub(crate) use super::motion::SessionMotion;
 pub(crate) use super::smoother::MovementSmoother;
 
 pub(crate) use super::ThreadContext;
@@ -22,7 +22,9 @@ pub(crate) use super::runtime_warning_limiter;
 
 pub(crate) use super::fragment::{PendingMessage, reassemble_fragment};
 pub(crate) use super::packet_handler::handle_received_packet;
-pub(crate) use timeout::{PEER_TIMEOUT_CHECK_INTERVAL, recover_from_peer_loss, run_timeout_check};
+pub(crate) use timeout::{
+    PEER_TIMEOUT_CHECK_INTERVAL, RecoveryChoice, recover_from_peer_loss, run_timeout_check,
+};
 
 pub(crate) mod input_loop;
 pub(crate) mod status;

@@ -6,7 +6,7 @@ use crate::core::layout::EdgeSpanBp;
 use crate::platform::{DisplayBounds, PeerEdge};
 
 use super::edge_detector::EdgeDwell;
-use super::layout_state::{OutboundTarget, RuntimeContact};
+use super::layout_state::{OutboundTarget, ContactView};
 use super::topology::{DisplayTopology, clamp_to_display_union};
 
 const ALL_EDGES: [PeerEdge; 4] = [
@@ -65,7 +65,7 @@ impl EdgeProbe {
         });
 
         let detected = edge.map(|edge| OutboundTarget {
-            contact: RuntimeContact {
+            contact: ContactView {
                 peer_id: "probe".to_string(),
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), edge as u16),
                 local: EdgeSpanBp {

@@ -22,12 +22,12 @@ use crate::core::events::ClipboardSequence;
 use crate::core::platform::ThroughputMetrics;
 use crate::core::platform::traits::{ClipboardManager, NetworkState as NetworkStateTrait};
 use crate::events::{Event, LayoutUpdateEvent};
-use crate::platform::shared::cursor_state::CursorState;
+use crate::platform::shared::cursor_state::ModePhase;
 use crate::platform::shared::layout_state::{
-    LayoutState, RuntimeContact, runtime_contacts_for_peers,
+    ContactBook, ContactView, runtime_contacts_for_peers,
 };
-use crate::platform::shared::runtime::{NetworkState, join_runtime_threads, spawn_runtime_threads};
-use crate::platform::shared::transition::TransitionState;
+use crate::platform::shared::runtime::{InputTurn, NetworkState, join_input_turn};
+use crate::platform::shared::transition::DisplayExtent;
 use crate::platform::{DisplayBounds, DisplayManager, EventInjection, PeerEdge, TransferMode};
 use crate::quic::PeerConnection;
 
@@ -49,8 +49,8 @@ struct PeerRecord {
 struct RunningState {
     config: RuntimeConfig,
     network: Arc<NetworkState>,
-    cursor: Arc<CursorState>,
-    transition: Arc<TransitionState>,
+    mode_phase: Arc<ModePhase>,
+    extent: Arc<DisplayExtent>,
     clipboard_sync: Option<Arc<ClipboardSync>>,
     transfer_sync: Option<Arc<crate::core::transfer::TransferSync>>,
     clipboard_task: Option<tokio::task::JoinHandle<()>>,
@@ -69,21 +69,21 @@ struct SessionState {
     session_event_rx: Option<crossbeam_channel::Receiver<SessionEvent>>,
 }
 
-pub(crate) struct SessionManager {
+pub(crate) struct SessionRun {
     display: Arc<dyn DisplayManager + Send + Sync>,
     injection: Arc<dyn EventInjection>,
     source_marker: u64,
     platform_name: &'static str,
     create_thread_display: ThreadDisplayFactory,
-    cursor: Arc<CursorState>,
-    layout: Arc<LayoutState>,
+    mode_phase: Arc<ModePhase>,
+    contacts: Arc<ContactBook>,
     layout_update_tx: mpsc::Sender<LayoutUpdateEvent>,
     clipboard: Option<Arc<dyn ClipboardManager>>,
     clipboard_sequence: Arc<ClipboardSequence>,
     state: Mutex<SessionState>,
 }
 
-impl SessionManager {
+impl SessionRun {
     pub(crate) fn new(
         display: Arc<dyn DisplayManager + Send + Sync>,
         injection: Arc<dyn EventInjection>,
@@ -95,7 +95,7 @@ impl SessionManager {
     ) -> Self {
         let clipboard_sequence = Arc::new(ClipboardSequence::new());
         let (layout_update_tx, layout_update_rx) = mpsc::channel(32);
-        let cursor = Arc::new(CursorState::new(Arc::clone(&capture_policy)));
+        let cursor = Arc::new(ModePhase::new(Arc::clone(&capture_policy)));
         let initial_state = SessionState {
             layout_update_rx: Some(layout_update_rx),
             ..Default::default()
@@ -106,8 +106,8 @@ impl SessionManager {
             source_marker,
             platform_name,
             create_thread_display,
-            cursor,
-            layout: Arc::new(LayoutState::default()),
+            mode_phase: cursor,
+            contacts: Arc::new(ContactBook::default()),
             layout_update_tx,
             clipboard,
             clipboard_sequence,
@@ -160,7 +160,7 @@ impl SessionManager {
             .is_some()
     }
 
-    fn resolved_runtime_contacts(&self, state: &SessionState) -> Vec<RuntimeContact> {
+    fn resolved_runtime_contacts(&self, state: &SessionState) -> Vec<ContactView> {
         let local_bounds = self.display.get_virtual_bounds().ok();
         let peer_bounds = state
             .peers
@@ -243,7 +243,7 @@ impl SessionManager {
 
     fn replace_runtime_layout(&self, state: &SessionState, _active_target: Option<SocketAddr>) {
         let contacts = self.resolved_runtime_contacts(state);
-        self.layout.replace(contacts);
+        self.contacts.replace(contacts);
     }
 
     fn local_identity(&self) -> Option<PeerRefSnapshot> {
@@ -263,34 +263,34 @@ impl SessionManager {
         })
     }
 
-    pub(crate) fn runtime_transition(&self) -> Option<Arc<TransitionState>> {
+    pub(crate) fn runtime_transition(&self) -> Option<Arc<DisplayExtent>> {
         self.state.lock().ok().and_then(|state| {
             state
                 .running
                 .as_ref()
-                .map(|running| Arc::clone(&running.transition))
+                .map(|running| Arc::clone(&running.extent))
         })
     }
 
-    pub(crate) fn runtime_layout(&self) -> Option<Arc<LayoutState>> {
+    pub(crate) fn runtime_layout(&self) -> Option<Arc<ContactBook>> {
         self.state
             .lock()
             .ok()
-            .and_then(|state| state.running.as_ref().map(|_| Arc::clone(&self.layout)))
+            .and_then(|state| state.running.as_ref().map(|_| Arc::clone(&self.contacts)))
     }
 
-    pub(crate) fn runtime_cursor(&self) -> Option<Arc<CursorState>> {
+    pub(crate) fn runtime_cursor(&self) -> Option<Arc<ModePhase>> {
         self.state.lock().ok().and_then(|state| {
             state
                 .running
                 .as_ref()
-                .map(|running| Arc::clone(&running.cursor))
+                .map(|running| Arc::clone(&running.mode_phase))
         })
     }
 
     #[allow(dead_code)]
-    pub(crate) fn cursor(&self) -> Arc<CursorState> {
-        Arc::clone(&self.cursor)
+    pub(crate) fn cursor(&self) -> Arc<ModePhase> {
+        Arc::clone(&self.mode_phase)
     }
 
     pub(crate) fn display(&self) -> &dyn DisplayManager {
@@ -325,14 +325,14 @@ impl SessionManager {
 
         let (network, session_event_rx) = NetworkState::new(&config, self.source_marker)?;
         let network = Arc::new(network);
-        if self.cursor.mode() != TransferMode::LocalControl {
-            self.cursor
+        if self.mode_phase.mode() != TransferMode::LocalControl {
+            self.mode_phase
                 .set_mode(TransferMode::LocalControl, self.injection.as_ref())?;
         } else {
             self.injection.set_cursor_hidden(false)?;
         }
-        let transition = Arc::new(TransitionState::new(self.display.as_ref())?);
-        let cursor = Arc::clone(&self.cursor);
+        let transition = Arc::new(DisplayExtent::new(self.display.as_ref())?);
+        let cursor = Arc::clone(&self.mode_phase);
         if let Some(cfg) = &layout_config {
             network.set_swap_alt_cmd(cfg.swap_alt_cmd);
             network.set_modifier_mapping(cfg.modifier_mapping.unwrap_or_default());
@@ -385,7 +385,8 @@ impl SessionManager {
         )));
 
         let running = Arc::new(AtomicBool::new(true));
-        let threads = spawn_runtime_threads(
+        let input_turn = InputTurn::new();
+        input_turn.spawn(
             self.platform_name,
             &*self.create_thread_display,
             Arc::clone(&self.injection),
@@ -395,12 +396,13 @@ impl SessionManager {
             Arc::clone(&network),
             Arc::clone(&cursor),
             Arc::clone(&transition),
-            Arc::clone(&self.layout),
+            Arc::clone(&self.contacts),
             self.layout_update_tx.clone(),
             config.movement_cadence_us,
             clipboard_sync.clone(),
             transfer_sync.clone(),
         )?;
+        let threads = input_turn.into_handles();
 
         let announce_peers = active_peers
             .iter()
@@ -413,8 +415,8 @@ impl SessionManager {
             state.running = Some(RunningState {
                 config,
                 network: Arc::clone(&network),
-                cursor: Arc::clone(&cursor),
-                transition: Arc::clone(&transition),
+                mode_phase: Arc::clone(&cursor),
+                extent: Arc::clone(&transition),
                 clipboard_sync,
                 transfer_sync,
                 clipboard_task,
@@ -459,19 +461,19 @@ impl SessionManager {
         running.run_signal.store(false, Ordering::SeqCst);
         running.network.stop_outbound_input();
         let mut restore_error = running
-            .cursor
-            .transition_to_local_control(self.injection.as_ref(), None)
+            .mode_phase
+            .restore_local(self.injection.as_ref(), None)
             .err();
         running.network.shutdown_endpoint();
-        if let Err(err) = join_runtime_threads(running.threads)
+        if let Err(err) = join_input_turn(running.threads)
             && stop_error.is_none()
         {
             stop_error = Some(err);
         }
-        if running.cursor.mode() != TransferMode::LocalControl {
+        if running.mode_phase.mode() != TransferMode::LocalControl {
             restore_error = running
-                .cursor
-                .transition_to_local_control(self.injection.as_ref(), None)
+                .mode_phase
+                .restore_local(self.injection.as_ref(), None)
                 .err();
         }
         if stop_error.is_none() {
@@ -488,22 +490,22 @@ impl SessionManager {
         if let Some(running) = state.running.as_ref() {
             running.network.stop_outbound_input();
             let (pending_handoff, runtime_recovery) =
-                running.cursor.take_pending_handoff_and_recovery();
+                running.mode_phase.take_pending_handoff_and_recovery();
             let recovery = runtime_recovery
-                .or_else(|| running.cursor.last_edge_position())
+                .or_else(|| running.mode_phase.last_edge_position())
                 .or_else(|| {
                     running
-                        .transition
+                        .extent
                         .topology_snapshot()
                         .ok()
                         .map(|t| crate::platform::shared::topology::recovery_point(&t))
                 });
             running
-                .cursor
-                .transition_to_local_control(self.injection.as_ref(), recovery)?;
-            running.cursor.record_transition(running.network.mono_us());
+                .mode_phase
+                .restore_local(self.injection.as_ref(), recovery)?;
+            running.mode_phase.record_transition(running.network.mono_us());
             tracing::info!(
-                domain = "runtime.transition",
+                domain = "runtime.extent",
                 transition_key = "handoff_recovery",
                 handoff_id = pending_handoff
                     .as_ref()
@@ -558,13 +560,13 @@ impl SessionManager {
     }
 }
 
-impl crate::core::platform::SessionEngine for SessionManager {
+impl crate::core::platform::SessionEngine for SessionRun {
     fn start(&self, event_rx: mpsc::Receiver<crate::platform::CapturedInputEvent>) -> Result<()> {
-        SessionManager::start_network(self, event_rx)
+        SessionRun::start_network(self, event_rx)
     }
 
     fn set_local_identity(&self, peer: PeerRefSnapshot) -> Result<()> {
-        SessionManager::set_local_identity(self, peer)
+        SessionRun::set_local_identity(self, peer)
     }
 
     fn configure_runtime(
@@ -577,7 +579,7 @@ impl crate::core::platform::SessionEngine for SessionManager {
         clipboard_poll_interval_ms: u64,
         clipboard_ack_timeout_ms: u64,
     ) -> Result<()> {
-        SessionManager::configure_runtime(
+        SessionRun::configure_runtime(
             self,
             endpoint,
             batch_window_us,
@@ -590,11 +592,11 @@ impl crate::core::platform::SessionEngine for SessionManager {
     }
 
     fn emergency_unlock(&self) -> Result<()> {
-        SessionManager::emergency_unlock(self)
+        SessionRun::emergency_unlock(self)
     }
 
     fn shutdown(&self) -> Result<()> {
-        SessionManager::stop_network(self)
+        SessionRun::stop_network(self)
     }
 
     fn send_layout_update(&self, update: LayoutUpdateEvent) -> Result<()> {
@@ -609,11 +611,11 @@ impl crate::core::platform::SessionEngine for SessionManager {
     }
 
     fn take_layout_update_rx(&self) -> Result<Option<mpsc::Receiver<LayoutUpdateEvent>>> {
-        SessionManager::take_layout_update_rx(self)
+        SessionRun::take_layout_update_rx(self)
     }
 
     fn take_session_event_rx(&self) -> Result<Option<crossbeam_channel::Receiver<SessionEvent>>> {
-        SessionManager::take_session_event_rx(self)
+        SessionRun::take_session_event_rx(self)
     }
 
     fn transfer_sync(&self) -> Option<Arc<crate::core::transfer::TransferSync>> {
@@ -811,7 +813,7 @@ impl crate::core::platform::SessionEngine for SessionManager {
     }
 }
 
-impl SessionManager {
+impl SessionRun {
     fn remove_peer_internal(&self, peer_id: &str, unpair: bool) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(record) = state.peers.remove(peer_id) else {
@@ -832,17 +834,17 @@ impl SessionManager {
                 .and_then(|target| running.network.peer_id_for_addr(target));
             let controls_cursor = active_target == Some(record.addr)
                 || active_peer_id.as_deref() == Some(peer_id)
-                || running.cursor.is_session_peer(Some(peer_id), record.addr);
+                || running.mode_phase.is_session_peer(Some(peer_id), record.addr);
             if controls_cursor {
                 running.network.stop_outbound_input();
-                let was_remote = running.cursor.mode().is_remote_control();
+                let was_remote = running.mode_phase.mode().is_remote_control();
                 let (_, saved_position) = running
-                    .cursor
+                    .mode_phase
                     .take_pending_handoff_for_peer(Some(peer_id), record.addr);
                 let recovery = if was_remote { saved_position } else { None };
                 if let Err(error) = running
-                    .cursor
-                    .transition_to_local_control(self.injection.as_ref(), recovery)
+                    .mode_phase
+                    .restore_local(self.injection.as_ref(), recovery)
                 {
                     tracing::warn!(
                         peer_id,

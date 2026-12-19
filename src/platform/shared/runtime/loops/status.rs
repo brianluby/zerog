@@ -2,7 +2,7 @@
 
 pub(crate) fn process_network_event_internal(
     injection: &dyn crate::platform::EventInjection,
-    cursor: Option<std::sync::Arc<crate::platform::shared::cursor_state::CursorState>>,
+    cursor: Option<std::sync::Arc<crate::platform::shared::cursor_state::ModePhase>>,
     event: super::Event,
 ) -> anyhow::Result<()> {
     use super::Event;
@@ -10,7 +10,11 @@ pub(crate) fn process_network_event_internal(
         Event::MouseMove { .. } => Ok(()),
         Event::MouseButton { button, pressed } => {
             if let Some(state) = cursor.as_ref() {
-                state.set_button_state(button, pressed);
+                if pressed {
+                    state.press_button(button);
+                } else {
+                    state.release_button(button);
+                }
             }
             injection.inject_mouse_button(button, pressed)
         }
@@ -30,7 +34,7 @@ pub(crate) fn process_network_event_internal(
         Event::TakeControlAck { .. } => Ok(()),
         Event::ReleaseControl => {
             if let Some(state) = cursor.as_ref() {
-                state.transition_to_local_control(injection, None)?;
+                state.restore_local(injection, None)?;
             }
             Ok(())
         }
@@ -60,12 +64,12 @@ pub(crate) fn process_network_event_internal(
 
 fn process_legacy_take_control(
     injection: &dyn crate::platform::EventInjection,
-    cursor: Option<std::sync::Arc<crate::platform::shared::cursor_state::CursorState>>,
+    cursor: Option<std::sync::Arc<crate::platform::shared::cursor_state::ModePhase>>,
     initial_x: i32,
     initial_y: i32,
 ) -> anyhow::Result<()> {
     if let Some(state) = cursor.as_ref() {
-        state.transition_to_local_control(injection, Some((initial_x, initial_y)))?;
+        state.restore_local(injection, Some((initial_x, initial_y)))?;
         return Ok(());
     }
     injection.warp_cursor(initial_x, initial_y)

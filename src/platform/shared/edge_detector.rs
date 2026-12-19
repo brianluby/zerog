@@ -111,7 +111,7 @@ mod tests {
     use super::EdgeDwell;
     use crate::core::layout::EdgeSpanBp;
     use crate::platform::PeerEdge;
-    use crate::platform::shared::layout_state::{OutboundTarget, RuntimeContact};
+    use crate::platform::shared::layout_state::{OutboundTarget, ContactView};
 
     fn test_addr() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 12345)
@@ -119,7 +119,7 @@ mod tests {
 
     fn target(edge: PeerEdge, addr: SocketAddr) -> OutboundTarget {
         OutboundTarget {
-            contact: RuntimeContact {
+            contact: ContactView {
                 peer_id: "peer".to_string(),
                 addr,
                 local: EdgeSpanBp {

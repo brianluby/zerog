@@ -1,4 +1,4 @@
-use crate::core::layout::{EdgeSpanBp, ResolvedLayout};
+use crate::core::layout::{EdgeSpanBp, ResolvedLayout, map_position_bp};
 use crate::platform::PeerEdge;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -6,11 +6,11 @@ use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutboundTarget {
-    pub(crate) contact: RuntimeContact,
+    pub(crate) contact: ContactView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RuntimeContact {
+pub(crate) struct ContactView {
     pub(crate) peer_id: String,
     pub(crate) addr: SocketAddr,
     pub(crate) local: EdgeSpanBp,
@@ -21,16 +21,16 @@ pub(crate) struct RuntimeContact {
 }
 
 #[derive(Default)]
-pub(crate) struct LayoutState {
-    contacts: Mutex<Vec<RuntimeContact>>,
+pub(crate) struct ContactBook {
+    contacts: Mutex<Vec<ContactView>>,
 }
 
-impl LayoutState {
-    pub(crate) fn replace(&self, contacts: Vec<RuntimeContact>) {
+impl ContactBook {
+    pub(crate) fn replace(&self, contacts: Vec<ContactView>) {
         *self.contacts.lock().expect("layout state lock poisoned") = contacts;
     }
 
-    pub(crate) fn contacts(&self) -> Vec<RuntimeContact> {
+    pub(crate) fn contacts(&self) -> Vec<ContactView> {
         self.contacts
             .lock()
             .expect("layout state lock poisoned")
@@ -41,7 +41,7 @@ impl LayoutState {
         &self,
         edge: PeerEdge,
         position_bp: u16,
-    ) -> Option<RuntimeContact> {
+    ) -> Option<ContactView> {
         self.contacts()
             .into_iter()
             .filter(|contact| contact.local.edge == edge && contact.local.contains(position_bp))
@@ -57,7 +57,7 @@ impl LayoutState {
         peer_id: &str,
         edge: PeerEdge,
         position_bp: u16,
-    ) -> Option<RuntimeContact> {
+    ) -> Option<ContactView> {
         self.contacts()
             .into_iter()
             .filter(|contact| contact.peer_id == peer_id && contact.local.edge == edge)
@@ -67,13 +67,28 @@ impl LayoutState {
                 (center - position).abs()
             })
     }
+
+    /// The peer's contact; a placed contact wins over a whole-edge fallback.
+    pub(crate) fn contact_for_peer(&self, peer_id: &str) -> Option<ContactView> {
+        self.contacts()
+            .into_iter()
+            .filter(|contact| contact.peer_id == peer_id)
+            .min_by_key(|contact| contact.fallback)
+    }
+
+    /// Maps a position along the sender's span onto this peer's receiver span,
+    /// reading the contact from this book (clamped/proportional per §B2).
+    pub(crate) fn receiver_edge_bp(&self, peer_id: &str, sender_bp: u16) -> Option<u16> {
+        let contact = self.contact_for_peer(peer_id)?;
+        Some(map_position_bp(sender_bp, contact.local, contact.remote))
+    }
 }
 
 pub(crate) fn runtime_contacts_for_peers(
     resolved: &ResolvedLayout,
     peer_addrs: &HashMap<String, SocketAddr>,
     fallback_edges: &HashMap<String, PeerEdge>,
-) -> Vec<RuntimeContact> {
+) -> Vec<ContactView> {
     let mut contacts = Vec::new();
     let mut seen_peers = HashSet::new();
     let mut used_edges = HashSet::new();
@@ -84,7 +99,7 @@ pub(crate) fn runtime_contacts_for_peers(
         };
         seen_peers.insert(contact.peer_id.clone());
         used_edges.insert(contact.local.edge);
-        contacts.push(RuntimeContact {
+        contacts.push(ContactView {
             peer_id: contact.peer_id.clone(),
             addr,
             local: contact.local,
@@ -115,7 +130,7 @@ pub(crate) fn runtime_contacts_for_peers(
             .find(|edge| !used_edges.contains(edge))
             .unwrap_or(preferred);
         used_edges.insert(edge);
-        contacts.push(RuntimeContact {
+        contacts.push(ContactView {
             peer_id: peer_id.clone(),
             addr: *addr,
             local: EdgeSpanBp {
@@ -149,7 +164,7 @@ const FALLBACK_EDGE_ORDER: [PeerEdge; 4] = [
 
 #[cfg(test)]
 mod tests {
-    use super::{runtime_contacts_for_peers, LayoutState};
+    use super::{runtime_contacts_for_peers, ContactBook};
     use crate::core::api::ConfigSnapshot;
     use crate::core::events::LayoutPlacement;
     use crate::core::layout::{
@@ -231,7 +246,7 @@ mod tests {
 
     #[test]
     fn placed_contact_wins_over_fallback_on_a_shared_edge() {
-        let state = LayoutState::default();
+        let state = ContactBook::default();
         let placed_span = EdgeSpanBp {
             edge: PeerEdge::Right,
             start_bp: 0,
@@ -243,14 +258,14 @@ mod tests {
             end_bp: 10_000,
         };
         state.replace(vec![
-            super::RuntimeContact {
+            super::ContactView {
                 peer_id: "peer-fallback".to_string(),
                 addr: addr(5001),
                 local: full_span,
                 remote: full_span,
                 fallback: true,
             },
-            super::RuntimeContact {
+            super::ContactView {
                 peer_id: "peer-placed".to_string(),
                 addr: addr(5002),
                 local: placed_span,
@@ -270,8 +285,8 @@ mod tests {
 
     #[test]
     fn layout_state_replaces_contacts() {
-        let state = LayoutState::default();
-        let contact = super::RuntimeContact {
+        let state = ContactBook::default();
+        let contact = super::ContactView {
             peer_id: "peer".to_string(),
             addr: "127.0.0.1:5001".parse().expect("valid addr"),
             local: EdgeSpanBp {
@@ -294,7 +309,7 @@ mod tests {
 
     #[test]
     fn contact_for_position_chooses_matching_runtime_contact() {
-        let state = LayoutState::default();
+        let state = ContactBook::default();
         let resolved = ResolvedLayout::new(vec![
             LayoutContact {
                 peer_id: "peer-top".to_string(),

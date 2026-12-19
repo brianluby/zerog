@@ -37,6 +37,7 @@ use crate::core::platform::traits::NetworkState as NetworkStateTrait;
 use crate::events::{Event, LayoutUpdateEvent, Packet, PeerState};
 use crate::platform::TransferMode;
 
+use crate::platform::shared::cursor_state::MotionSessionCounter;
 use super::super::metrics::MetricsTracker;
 use super::super::network::batching::BatchManager;
 use super::super::network::registry_impl::PeerRegistry;
@@ -88,8 +89,8 @@ pub(crate) struct NetworkState {
     sender_id: u64,
     /// Sequence number counter for outgoing packets.
     seq: AtomicU32,
-    /// Sequence number counter for ownership handoff motion sessions.
-    motion_session_seq: AtomicU64,
+    /// Issues motion-session ids for ownership handoffs.
+    motion_sessions: MotionSessionCounter,
     /// Motion session currently used for locally captured remote input.
     outbound_input: Mutex<Option<OutboundInputSession>>,
     /// Start time for monotonic timestamp generation.
@@ -142,7 +143,7 @@ impl NetworkState {
                 endpoint: Arc::clone(&config.endpoint),
                 sender_id,
                 seq: AtomicU32::new(0),
-                motion_session_seq: AtomicU64::new(0),
+                motion_sessions: MotionSessionCounter::new(),
                 outbound_input: Mutex::new(None),
                 start: Instant::now(),
                 batching: BatchManager::new(config.batch_window_us, config.max_events_per_packet),
@@ -352,10 +353,8 @@ impl NetworkState {
         self.seq.fetch_add(1, Ordering::Relaxed) as u64
     }
 
-    pub(crate) fn next_motion_session_id(&self) -> u64 {
-        self.motion_session_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1)
+    pub(crate) fn motion_sessions(&self) -> &MotionSessionCounter {
+        &self.motion_sessions
     }
 
     pub(crate) fn mark_packet_received(&self, addr: SocketAddr) {
@@ -850,7 +849,7 @@ fn log_outbound_events(addr: Option<SocketAddr>, events: &[Event]) {
                 ..
             } => {
                 info!(
-                    domain = "runtime.transition",
+                    domain = "runtime.extent",
                     transition_key = "handoff_request_sent",
                     handoff_id = *motion_session_id,
                     peer = ?addr,
@@ -861,7 +860,7 @@ fn log_outbound_events(addr: Option<SocketAddr>, events: &[Event]) {
             }
             Event::ReleaseControl => {
                 info!(
-                    domain = "runtime.transition",
+                    domain = "runtime.extent",
                     peer = ?addr,
                     "sending ReleaseControl"
                 );
@@ -874,7 +873,7 @@ fn log_outbound_events(addr: Option<SocketAddr>, events: &[Event]) {
                 ..
             } => {
                 info!(
-                    domain = "runtime.transition",
+                    domain = "runtime.extent",
                     transition_key = "redirect_request_sent",
                     handoff_id = *motion_session_id,
                     peer = ?addr,
