@@ -1,21 +1,22 @@
-use super::motion::RemoteMotionTracker;
+use super::motion::{PendingMotion, PreHandoffBuffer, ReceiverPlacement};
 
 pub(crate) struct MovementSmoother {
     pub(crate) active: bool,
-    /// The latest target position received from remote.
-    target: Option<(f64, f64)>,
     /// The last position actually injected.
     current: Option<(f64, f64)>,
-    motion: RemoteMotionTracker,
+    /// Pre-handoff motions and where accepted totals land; the placement
+    /// also owns the target awaiting a committed injection.
+    placement: ReceiverPlacement,
+    buffer: PreHandoffBuffer,
 }
 
 impl MovementSmoother {
     pub(crate) fn new() -> Self {
         Self {
             active: false,
-            target: None,
             current: None,
-            motion: RemoteMotionTracker::new(),
+            placement: ReceiverPlacement::new(),
+            buffer: PreHandoffBuffer::new(),
         }
     }
 
@@ -25,15 +26,21 @@ impl MovementSmoother {
         handoff_seq: u32,
         session_id: u64,
     ) -> Vec<(f64, f64)> {
-        let targets = self.motion.start(sender_id, handoff_seq, session_id);
-        if let Some(&target) = targets.last() {
-            self.target = Some(target);
-        }
-        targets
+        self.buffer.begin(handoff_seq);
+        self.placement
+            .begin_session(sender_id, handoff_seq, session_id);
+        self.buffer
+            .drain_for_replay(sender_id, session_id)
+            .into_iter()
+            .filter_map(|motion| {
+                self.placement
+                    .place(motion.packet_seq, motion.total_dx, motion.total_dy)
+            })
+            .collect()
     }
 
     pub(crate) fn matches_motion_session(&self, sender_id: u64, session_id: u64) -> bool {
-        self.motion.matches_session(sender_id, session_id)
+        self.placement.matches_session(sender_id, session_id)
     }
 
     pub(crate) fn apply_remote_motion(
@@ -44,11 +51,17 @@ impl MovementSmoother {
         total_dx: i64,
         total_dy: i64,
     ) -> Option<(f64, f64)> {
-        let target = self
-            .motion
-            .apply(sender_id, packet_seq, session_id, total_dx, total_dy)?;
-        self.target = Some(target);
-        Some(target)
+        if !self.placement.matches_session(sender_id, session_id) {
+            self.buffer.offer(PendingMotion {
+                sender_id,
+                session_id,
+                packet_seq,
+                total_dx,
+                total_dy,
+            });
+            return None;
+        }
+        self.placement.place(packet_seq, total_dx, total_dy)
     }
 
     /// Called on each poll tick. Returns the position to inject, or None if
@@ -57,35 +70,41 @@ impl MovementSmoother {
         if !self.active {
             return None;
         }
-        self.target.filter(|target| Some(*target) != self.current)
+        self.placement
+            .pending_target()
+            .filter(|target| Some(*target) != self.current)
     }
 
     /// Commits a position after the operating system accepts the injection.
+    /// Committing a position other than the pending target (the handoff
+    /// entry point) leaves the pending target for the next tick.
     pub(crate) fn commit_injection(&mut self, position: (f64, f64)) {
         self.current = Some(position);
+        if self.placement.pending_target() == Some(position) {
+            self.placement.commit_pending();
+        }
     }
 
     /// Activate movement tracking when TakeControl is received.
     pub(crate) fn activate(&mut self) {
         self.active = true;
-        self.target = None;
         self.current = None;
-        self.motion.reset();
+        self.placement.reset();
+        self.buffer.reset();
     }
 
     /// Deactivate movement tracking when ReleaseControl is received.
     pub(crate) fn deactivate(&mut self) {
         self.active = false;
-        self.target = None;
         self.current = None;
-        self.motion.reset();
+        self.placement.reset();
+        self.buffer.reset();
     }
 
     /// Immediately snap to a position used for TakeControl initial placement.
     pub(crate) fn snap_to(&mut self, x: f64, y: f64) {
         self.current = Some((x, y));
-        self.target = Some((x, y));
-        self.motion.set_origin((x, y));
+        self.placement.place_at(x, y);
     }
 
     pub(crate) fn set_displays(
@@ -94,8 +113,8 @@ impl MovementSmoother {
         bounds: Option<crate::platform::DisplayBounds>,
         sender_bounds: Option<crate::platform::DisplayBounds>,
     ) {
-        self.motion.set_displays(displays, bounds);
-        self.motion.set_sender_bounds(sender_bounds);
+        self.placement.set_displays(displays, bounds);
+        self.placement.set_sender_display(sender_bounds);
     }
 }
 
@@ -168,6 +187,8 @@ mod tests {
         assert_eq!(smoother.apply_remote_motion(7, 11, 20, 10, 5), None);
         assert_eq!(smoother.tick(), None);
         smoother.start_motion(7, 10, 20);
+        // Committing the entry point must not swallow the replayed target.
+        smoother.commit_injection((100.0, 50.0));
         assert_eq!(smoother.tick(), Some((110.0, 55.0)));
         smoother.deactivate();
         assert_eq!(smoother.tick(), None);
