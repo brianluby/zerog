@@ -16,10 +16,10 @@ pub(crate) mod transport;
 
 pub(crate) use loops::process_network_event_internal;
 pub(crate) use network::{
-    FragmentHeader, HEARTBEAT_INTERVAL, NetworkState, PEER_TIMEOUT, PING_INTERVAL, RuntimeConfig,
+    HEARTBEAT_INTERVAL, PEER_TIMEOUT, PING_INTERVAL, PeerTraffic, RuntimeConfig,
     input_activity_state,
 };
-pub(crate) use transport::is_input_event;
+pub(crate) use transport::{FragmentHeader, event_is_input};
 
 use crate::core::api::PeerRefSnapshot;
 use crate::core::platform::traits::{DisplayManager, EventInjection};
@@ -43,7 +43,7 @@ pub(crate) const WARN_RATE_LIMIT_POLICY: RateLimitPolicy =
     RateLimitPolicy::new(5_000, 3, RollupLevel::Debug);
 
 pub(crate) struct RuntimeDependencies {
-    pub(crate) network: Arc<NetworkState>,
+    pub(crate) network: Arc<PeerTraffic>,
     pub(crate) cursor: Arc<CursorState>,
     pub(crate) transition: Arc<TransitionState>,
     pub(crate) layout: Arc<LayoutState>,
@@ -120,7 +120,7 @@ impl Runtime {
         event_rx: mpsc::Receiver<CapturedInputEvent>,
         local_identity: Option<PeerRefSnapshot>,
         running: Arc<AtomicBool>,
-        network: Arc<NetworkState>,
+        network: Arc<PeerTraffic>,
         cursor: Arc<CursorState>,
         transition: Arc<TransitionState>,
         layout: Arc<LayoutState>,
@@ -153,7 +153,7 @@ impl Runtime {
             let handle = match std::thread::Builder::new()
                 .name(format!("{platform}-engine-input"))
                 .spawn(move || {
-                    super::priority::set_realtime_thread_priority();
+                    super::priority::raise_thread_priority();
                     loops::input_loop(event_rx, thread_endpoint, thread_running, ctx, cadence_us)
                 }) {
                 Ok(handle) => handle,
@@ -198,7 +198,7 @@ pub(crate) fn spawn_runtime_threads(
     event_rx: mpsc::Receiver<CapturedInputEvent>,
     local_identity: Option<PeerRefSnapshot>,
     running: Arc<AtomicBool>,
-    network: Arc<NetworkState>,
+    network: Arc<PeerTraffic>,
     cursor: Arc<CursorState>,
     transition: Arc<TransitionState>,
     layout: Arc<LayoutState>,

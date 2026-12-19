@@ -13,7 +13,7 @@ use crate::quic::{CertificateStore, PinCheck, fingerprint_of};
 use crate::core::platform::engine::SessionEvent;
 use crate::core::platform::traits::{DisplayManager, PermissionChecker};
 use crate::core::platform::{DisplayBounds, PeerEdge};
-use crate::quic::QuicEndpoint;
+use crate::quic::Endpoint;
 use anyhow::Result;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 fn test_connector(peer_id: &str) -> SharedPeerConnector {
     let certs_dir = tempfile::tempdir().unwrap();
     let cert_store = CertificateStore::load_or_create(certs_dir.path()).unwrap();
-    let endpoint = Arc::new(QuicEndpoint::new(0, peer_id, cert_store).unwrap());
+    let endpoint = Arc::new(Endpoint::create(cert_store, peer_id, 0).unwrap());
     Arc::new(PeerConnector::new(
         endpoint,
         peer_id.to_string(),
@@ -109,7 +109,7 @@ struct FakeEngine {
     display: FakeDisplay,
     permission: FakePermission,
     failure: StartupFailure,
-    endpoint: Option<Arc<QuicEndpoint>>,
+    endpoint: Option<Arc<Endpoint>>,
 }
 
 impl FakeEngine {
@@ -243,7 +243,7 @@ impl crate::core::platform::SessionEngine for FakeEngine {
 
     fn configure_runtime(
         &self,
-        _endpoint: Arc<QuicEndpoint>,
+        _endpoint: Arc<Endpoint>,
         _batch_window_us: u64,
         _max_events_per_packet: usize,
         _movement_cadence_us: u64,
@@ -291,40 +291,40 @@ impl crate::core::platform::SessionEngine for FakeEngine {
         Ok(())
     }
 
-    fn promote_connection(
+    fn promote(
         &self,
         peer_id: &str,
-        conn: Arc<crate::quic::PeerConnection>,
+        conn: Arc<crate::quic::TrackedConnection>,
     ) -> Result<()> {
         if let Some(endpoint) = &self.endpoint {
-            endpoint.promote_connection(peer_id, &conn)?;
+            endpoint.promote(peer_id, &conn)?;
         }
         Ok(())
     }
 
-    fn close_duplicate_connection(&self, conn: Arc<crate::quic::PeerConnection>, reason: &[u8]) {
+    fn close_duplicate(&self, conn: Arc<crate::quic::TrackedConnection>, reason: &[u8]) {
         if let Some(endpoint) = &self.endpoint {
-            endpoint.close_duplicate_connection(&conn, reason);
+            endpoint.close_duplicate(&conn, reason);
         }
     }
 
     fn remove_peer(&self, peer_id: &str) -> Result<()> {
         if let Some(endpoint) = &self.endpoint {
-            endpoint.remove_connection(peer_id);
+            endpoint.remove_for_peer(peer_id);
         }
         Ok(())
     }
 
     fn send_pairing_pending(&self, addr: SocketAddr, _peer_id: &str) -> Result<()> {
         if let Some(endpoint) = &self.endpoint {
-            assert!(endpoint.get_connection_by_addr(addr).is_some());
+            assert!(endpoint.connection_for_addr(addr).is_some());
         }
         Ok(())
     }
 
     fn send_pairing_approved(&self, addr: SocketAddr, _peer_id: &str) -> Result<()> {
         if let Some(endpoint) = &self.endpoint {
-            assert!(endpoint.get_connection_by_addr(addr).is_some());
+            assert!(endpoint.connection_for_addr(addr).is_some());
         }
         Ok(())
     }
@@ -724,7 +724,7 @@ async fn discovery_defers_dial_when_remote_is_initiator() {
     let peers = Arc::new(PeerStore::default());
     let certs_dir = tempfile::tempdir().unwrap();
     let cert_store = CertificateStore::load_or_create(certs_dir.path()).unwrap();
-    let endpoint = Arc::new(QuicEndpoint::new(0, "peer-b", cert_store).unwrap());
+    let endpoint = Arc::new(Endpoint::create(cert_store, "peer-b", 0).unwrap());
     let connector: SharedPeerConnector = Arc::new(PeerConnector::new(
         endpoint,
         "peer-b".to_string(),
@@ -894,7 +894,7 @@ async fn discovered_paired_peer_auto_connects() {
     let peers = Arc::new(PeerStore::default());
     let certs_dir = tempfile::tempdir().unwrap();
     let cert_store = CertificateStore::load_or_create(certs_dir.path()).unwrap();
-    let endpoint = Arc::new(QuicEndpoint::new(0, "peer-a", cert_store).unwrap());
+    let endpoint = Arc::new(Endpoint::create(cert_store, "peer-a", 0).unwrap());
     let connector: SharedPeerConnector = Arc::new(PeerConnector::new(
         endpoint,
         "peer-a".to_string(),
@@ -959,7 +959,7 @@ async fn discovered_paired_peer_does_not_auto_connect_when_paused() {
     let peers = Arc::new(PeerStore::default());
     let certs_dir = tempfile::tempdir().unwrap();
     let cert_store = CertificateStore::load_or_create(certs_dir.path()).unwrap();
-    let endpoint = Arc::new(QuicEndpoint::new(0, "peer-a", cert_store).unwrap());
+    let endpoint = Arc::new(Endpoint::create(cert_store, "peer-a", 0).unwrap());
     let connector: SharedPeerConnector = Arc::new(PeerConnector::new(
         endpoint,
         "peer-a".to_string(),
@@ -1007,10 +1007,10 @@ struct TestHarness {
     peers: Arc<PeerStore>,
     updates_rx: broadcast::Receiver<PeerUpdate>,
     controller_rx: mpsc::Receiver<ControllerEvent>,
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
     controller_loop: super::loop_runner::ControllerLoop,
     _certs_dir: tempfile::TempDir,
-    remote_endpoints: std::collections::HashMap<String, (Arc<QuicEndpoint>, tempfile::TempDir)>,
+    remote_endpoints: std::collections::HashMap<String, (Arc<Endpoint>, tempfile::TempDir)>,
 }
 
 impl TestHarness {
@@ -1019,7 +1019,7 @@ impl TestHarness {
         let peers = Arc::new(PeerStore::default());
         let certs_dir = tempfile::tempdir().unwrap();
         let cert_store = CertificateStore::load_or_create(certs_dir.path()).unwrap();
-        let endpoint = Arc::new(QuicEndpoint::new(0, local_peer_id, cert_store).unwrap());
+        let endpoint = Arc::new(Endpoint::create(cert_store, local_peer_id, 0).unwrap());
         let (updates_tx, updates_rx) = broadcast::channel(16);
         let updates = Arc::new(updates_tx);
         let engine: Arc<dyn crate::core::platform::SessionEngine> = Arc::new(FakeEngine {
@@ -1067,14 +1067,14 @@ impl TestHarness {
         peer_id: &str,
         name: &str,
         platform: Option<&str>,
-    ) -> Arc<crate::quic::PeerConnection> {
+    ) -> Arc<crate::quic::TrackedConnection> {
         let entry = self
             .remote_endpoints
             .entry(peer_id.to_string())
             .or_insert_with(|| {
                 let remote_dir = tempfile::tempdir().unwrap();
                 let remote_store = CertificateStore::load_or_create(remote_dir.path()).unwrap();
-                let remote_endpoint = Arc::new(QuicEndpoint::new(0, peer_id, remote_store).unwrap());
+                let remote_endpoint = Arc::new(Endpoint::create(remote_store, peer_id, 0).unwrap());
                 (remote_endpoint, remote_dir)
             });
         let remote_endpoint = Arc::clone(&entry.0);
@@ -1088,7 +1088,7 @@ impl TestHarness {
 
         let (inbound_conn_res, _outbound_conn_res) = tokio::join!(
             self.endpoint.accept(),
-            remote_endpoint.connect(server_addr, "localhost")
+            remote_endpoint.dial(server_addr, "localhost")
         );
         let inbound_conn = inbound_conn_res.unwrap();
 
@@ -1112,7 +1112,7 @@ impl TestHarness {
     async fn connect_outbound(
         &mut self,
         peer_id: &str,
-    ) -> (Arc<crate::quic::PeerConnection>, std::time::Instant) {
+    ) -> (Arc<crate::quic::TrackedConnection>, std::time::Instant) {
         let entry = self
             .remote_endpoints
             .entry(peer_id.to_string())
@@ -1120,7 +1120,7 @@ impl TestHarness {
                 let certs = tempfile::tempdir().unwrap();
                 let store = CertificateStore::load_or_create(certs.path()).unwrap();
                 (
-                    Arc::new(QuicEndpoint::new(0, peer_id, store).unwrap()),
+                    Arc::new(Endpoint::create(store, peer_id, 0).unwrap()),
                     certs,
                 )
             });
@@ -1130,7 +1130,7 @@ impl TestHarness {
             remote.local_addr().unwrap().port(),
         ));
         let (inbound, outbound) =
-            tokio::join!(remote.accept(), self.endpoint.connect(addr, "localhost"));
+            tokio::join!(remote.accept(), self.endpoint.dial(addr, "localhost"));
         inbound.unwrap();
         let attempt = self.peers.set_connecting(peer_id);
         (outbound.unwrap(), attempt)
@@ -1655,11 +1655,7 @@ fn outbound_pairing_registers_waiter_before_reading_early_approval() {
         rt.block_on(async {
             let mut harness = TestHarness::new("peer-local-early-approval");
             let certs = tempfile::tempdir().unwrap();
-            let remote = Arc::new(QuicEndpoint::new(
-                0,
-                "peer-remote",
-                CertificateStore::load_or_create(certs.path()).unwrap(),
-            ).unwrap());
+            let remote = Arc::new(Endpoint::create(CertificateStore::load_or_create(certs.path()).unwrap(), "peer-remote", 0).unwrap());
             let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, remote.local_addr().unwrap().port()));
             let mut inbound_rx = harness.endpoint.take_inbound_receiver().unwrap();
             let server = Arc::clone(&remote);
@@ -1681,11 +1677,11 @@ fn outbound_pairing_registers_waiter_before_reading_early_approval() {
             });
             let event = tokio::time::timeout(std::time::Duration::from_secs(2), harness.controller_rx.recv()).await.unwrap().unwrap();
 
-            assert!(harness.endpoint.get_connection("peer-remote").is_none());
+            assert!(harness.endpoint.connection_for_peer("peer-remote").is_none());
             assert!(inbound_rx.try_recv().is_err());
             harness.controller_loop.handle_controller_event(event);
             let message = tokio::time::timeout(std::time::Duration::from_secs(2), inbound_rx.recv()).await.unwrap().unwrap();
-            assert!(matches!(message, crate::platform::shared::quic::InboundMessage::Control(_, bytes) if bytes == vec![42]));
+            assert!(message.kind == crate::platform::shared::quic::InboundKind::Control && message.bytes == vec![42]);
             assert!(harness.controller_loop.pending_outbound_pairings.contains_key("peer-remote"));
             harness.controller_loop.handle_session_event(SessionEvent::SessionPairingApproved {
                 peer_id: "peer-remote".to_string(),

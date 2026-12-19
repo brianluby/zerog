@@ -259,7 +259,7 @@ fn run_event_tap_thread(
     event_tx: mpsc::Sender<CapturedInputEvent>,
     started_tx: SyncSender<Result<CFRunLoop, String>>,
 ) {
-    crate::platform::shared::priority::set_realtime_thread_priority();
+    crate::platform::shared::priority::raise_thread_priority();
     let source_marker = state.source_marker;
     let callback_data = Box::new(TapCallbackData {
         state: Arc::clone(&state),

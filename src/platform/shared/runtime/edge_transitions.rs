@@ -162,7 +162,7 @@ fn begin_handoff(
         .with_caps_lock(ctx.injection.caps_lock_active());
     let request_seq = match ctx
         .network
-        .send_packet_to_with_seq(contact.addr, vec![request.into_wire_event()])
+        .send_to(contact.addr, vec![request.into_wire_event()])
     {
         Ok(request_seq) => request_seq,
         Err(err) => {
@@ -257,7 +257,7 @@ fn request_redirect(
         receiver_position_bp,
         motion_session_id,
     };
-    if let Err(error) = ctx.network.send_packet_to(driver_addr, vec![request]) {
+    if let Err(error) = ctx.network.send_to(driver_addr, vec![request]) {
         warn!(error = %error, "failed to send RedirectControl");
         return;
     }
@@ -309,7 +309,7 @@ fn enter_remote_control(ctx: &ThreadContext, handoff: &HandoffContext) {
 }
 
 fn release_peer(ctx: &ThreadContext, addr: std::net::SocketAddr) {
-    if let Err(error) = ctx.network.send_packet_to(addr, vec![Event::ReleaseControl]) {
+    if let Err(error) = ctx.network.send_to(addr, vec![Event::ReleaseControl]) {
         warn!(error = %error, peer = %addr, "failed to release peer after aborted handoff");
     }
 }
@@ -371,17 +371,17 @@ fn detect_outbound_target(
         let Some(contact) = ctx.layout.contact_for_position(edge, position_bp) else {
             continue;
         };
-        if ctx.network.is_peer_timed_out(contact.addr) {
+        if ctx.network.was_timed_out(contact.addr) {
             continue;
         }
 
         let endpoint = ctx.network.endpoint();
         let has_active_connection = endpoint
-            .get_connection_by_addr(contact.addr)
+            .connection_for_addr(contact.addr)
             .filter(|conn| !conn.is_closed())
             .or_else(|| {
                 endpoint
-                    .get_connection(&contact.peer_id)
+                    .connection_for_peer(&contact.peer_id)
                     .filter(|conn| !conn.is_closed())
             })
             .is_some();

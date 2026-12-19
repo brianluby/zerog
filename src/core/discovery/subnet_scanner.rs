@@ -11,16 +11,16 @@ use tokio::time::timeout;
 use crate::core::discovery::DiscoveredPeer;
 use crate::core::handshake::{HandshakePeer, read_hello_message, write_hello_message};
 use crate::core::policies::{SUBNET_SCAN_CONCURRENCY, SUBNET_SCAN_PROBE_TIMEOUT};
-use crate::quic::QuicEndpoint;
+use crate::quic::Endpoint;
 
 /// Probes local `/24` subnets over QUIC when mDNS multicast is blocked.
 /// The endpoint is owned by the controller loop and handed in at construction.
 pub struct SubnetScanner {
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
 }
 
 impl SubnetScanner {
-    pub fn new(endpoint: Arc<QuicEndpoint>) -> Self {
+    pub fn new(endpoint: Arc<Endpoint>) -> Self {
         Self { endpoint }
     }
 
@@ -108,7 +108,7 @@ impl SubnetScanner {
         candidate_addr: SocketAddr,
         probe_timeout: Duration,
     ) -> Option<DiscoveredPeer> {
-        let connect_fut = self.endpoint.connect(candidate_addr, "localhost");
+        let connect_fut = self.endpoint.dial(candidate_addr, "localhost");
         let conn = match timeout(probe_timeout, connect_fut).await {
             Ok(Ok(conn)) => conn,
             _ => return None,
@@ -138,7 +138,7 @@ impl SubnetScanner {
         };
 
         self.endpoint
-            .abort_connection_attempt(&conn, b"subnet probe complete");
+            .abort_attempt(&conn, b"subnet probe complete");
         result
     }
 }
@@ -155,7 +155,7 @@ mod tests {
         crate::install_crypto_provider();
         let dir = TempDir::new().unwrap();
         let store = CertificateStore::load_or_create(dir.path()).unwrap();
-        let endpoint = Arc::new(QuicEndpoint::new(0, "scan-peer", store).unwrap());
+        let endpoint = Arc::new(Endpoint::create(store, "scan-peer", 0).unwrap());
         let candidates =
             SubnetScanner::new(endpoint).candidates(crate::core::policies::DEFAULT_PORT);
         for candidate in candidates {
@@ -177,7 +177,7 @@ mod tests {
 
         let server_dir = TempDir::new().unwrap();
         let server_store = CertificateStore::load_or_create(server_dir.path()).unwrap();
-        let server_endpoint = Arc::new(QuicEndpoint::new(0, "server-peer", server_store).unwrap());
+        let server_endpoint = Arc::new(Endpoint::create(server_store, "server-peer", 0).unwrap());
         let server_port = server_endpoint.local_addr().unwrap().port();
         let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server_port));
 
@@ -196,7 +196,7 @@ mod tests {
 
         let client_dir = TempDir::new().unwrap();
         let client_store = CertificateStore::load_or_create(client_dir.path()).unwrap();
-        let client_endpoint = Arc::new(QuicEndpoint::new(0, "client-peer", client_store).unwrap());
+        let client_endpoint = Arc::new(Endpoint::create(client_store, "client-peer", 0).unwrap());
         let local_peer = HandshakePeer::local("client-peer", "Client Peer", None, Vec::new());
 
         let discovered = SubnetScanner::new(client_endpoint)

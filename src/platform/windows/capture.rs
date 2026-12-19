@@ -264,7 +264,7 @@ impl EventCapture for WindowsEventCapture {
 }
 
 fn run_hook_thread(state: Arc<CaptureState>, started_tx: SyncSender<Result<u32, String>>) {
-    crate::platform::shared::priority::set_realtime_thread_priority();
+    crate::platform::shared::priority::raise_thread_priority();
     // SAFETY: Reading current thread id has no additional preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
 

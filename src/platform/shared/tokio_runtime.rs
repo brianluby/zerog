@@ -13,7 +13,7 @@ pub fn global_runtime_handle() -> tokio::runtime::Handle {
                 .enable_all()
                 .thread_name("tokio-runtime")
                 .on_thread_start(|| {
-                    crate::platform::shared::priority::set_realtime_thread_priority();
+                    crate::platform::shared::priority::raise_thread_priority();
                 })
                 .build()
                 .expect("failed to create global Tokio runtime");

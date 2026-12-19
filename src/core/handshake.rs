@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::peer_state::canonical_peer_id;
 use crate::core::platform::DisplayBounds;
-use crate::quic::{PeerConnection, PinCheck, QuicEndpoint};
+use crate::quic::{TrackedConnection, PinCheck, Endpoint};
 use tokio::time::timeout;
 use tracing::debug;
 
@@ -141,15 +141,15 @@ impl HandshakePeer {
 /// Stateless outbound handshake flow for establishing a peer identity.
 #[derive(Clone)]
 pub struct HandshakeClient {
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
     local_peer: HandshakePeer,
 }
 
 pub(crate) struct HandshakeConnection {
     pub(crate) peer: HandshakePeer,
-    pub(crate) connection: Arc<PeerConnection>,
+    pub(crate) connection: Arc<TrackedConnection>,
     pub(crate) certificate_trusted: bool,
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
     claimed: bool,
 }
 
@@ -163,19 +163,19 @@ impl Drop for HandshakeConnection {
     fn drop(&mut self) {
         if !self.claimed {
             self.endpoint
-                .abort_connection_attempt(&self.connection, b"unclaimed handshake connection");
+                .abort_attempt(&self.connection, b"unclaimed handshake connection");
         }
     }
 }
 
 struct ConnectionAttempt {
-    endpoint: Arc<QuicEndpoint>,
-    connection: Arc<PeerConnection>,
+    endpoint: Arc<Endpoint>,
+    connection: Arc<TrackedConnection>,
     completed: bool,
 }
 
 impl ConnectionAttempt {
-    fn new(endpoint: Arc<QuicEndpoint>, connection: Arc<PeerConnection>) -> Self {
+    fn new(endpoint: Arc<Endpoint>, connection: Arc<TrackedConnection>) -> Self {
         Self {
             endpoint,
             connection,
@@ -183,13 +183,13 @@ impl ConnectionAttempt {
         }
     }
 
-    fn connection(&self) -> &Arc<PeerConnection> {
+    fn connection(&self) -> &Arc<TrackedConnection> {
         &self.connection
     }
 
     fn abort(&mut self, reason: &[u8]) {
         self.endpoint
-            .abort_connection_attempt(&self.connection, reason);
+            .abort_attempt(&self.connection, reason);
         self.completed = true;
     }
 
@@ -202,13 +202,13 @@ impl Drop for ConnectionAttempt {
     fn drop(&mut self) {
         if !self.completed {
             self.endpoint
-                .abort_connection_attempt(&self.connection, b"connection handshake cancelled");
+                .abort_attempt(&self.connection, b"connection handshake cancelled");
         }
     }
 }
 
 impl HandshakeClient {
-    pub fn new(endpoint: Arc<QuicEndpoint>, local_peer: HandshakePeer) -> Self {
+    pub fn new(endpoint: Arc<Endpoint>, local_peer: HandshakePeer) -> Self {
         Self {
             endpoint,
             local_peer,
@@ -226,7 +226,7 @@ impl HandshakeClient {
             .await?;
         if let Err(error) = self
             .endpoint
-            .register_outbound_connection(&result.connection, &result.peer.peer_id)
+            .register(&result.connection, &result.peer.peer_id)
         {
             return Err(CoreError::Connection(error.to_string()));
         }
@@ -245,7 +245,7 @@ impl HandshakeClient {
 
         let deadline = Instant::now() + timeout_duration;
         let connect_timeout = deadline.saturating_duration_since(Instant::now());
-        let conn = match timeout(connect_timeout, self.endpoint.connect(addr, "localhost")).await {
+        let conn = match timeout(connect_timeout, self.endpoint.dial(addr, "localhost")).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(error)) => {
                 return Err(CoreError::Connection(format!(
@@ -293,10 +293,7 @@ impl HandshakeClient {
                         PinCheck::NotPinned => false,
                     }
                 };
-                if let Err(error) = self
-                    .endpoint
-                    .identify_connection(attempt.connection(), &peer.peer_id)
-                {
+                if let Err(error) = attempt.connection().identify(&peer.peer_id) {
                     attempt.abort(b"failed to identify connected peer");
                     return Err(CoreError::Connection(format!(
                         "failed to identify connected peer {}: {}",
@@ -337,7 +334,7 @@ impl HandshakeClient {
 
     async fn perform_handshake(
         &self,
-        conn: Arc<PeerConnection>,
+        conn: Arc<TrackedConnection>,
         is_auto_connect: bool,
     ) -> CoreResult<HandshakePeer> {
         let (mut send, mut recv) =
@@ -351,7 +348,7 @@ impl HandshakeClient {
             .map_err(|e| CoreError::Connection(format!("failed to finish hello stream: {}", e)))?;
 
         let mut peer = read_hello_message(&mut recv).await?;
-        peer.certificate = conn.peer_certificate();
+        peer.certificate = conn.presented_certificate_der();
         Ok(peer)
     }
 }
@@ -370,8 +367,8 @@ impl HandshakeResponder {
     /// by the remote outbound connector and responds with the local identity.
     pub async fn accept(
         &self,
-        endpoint: &QuicEndpoint,
-        conn: &Arc<PeerConnection>,
+        endpoint: &Endpoint,
+        conn: &Arc<TrackedConnection>,
     ) -> CoreResult<HandshakePeer> {
         let (mut send, mut recv) =
             conn.connection().accept_bi().await.map_err(|e| {
@@ -380,7 +377,7 @@ impl HandshakeResponder {
 
         let mut request = read_hello_message(&mut recv).await?;
 
-        let certificate = conn.peer_certificate().ok_or_else(|| {
+        let certificate = conn.presented_certificate_der().ok_or_else(|| {
             CoreError::Connection(
                 "inbound connection did not present a TLS certificate".to_string(),
             )
@@ -399,7 +396,7 @@ impl HandshakeResponder {
         }
         request.certificate = Some(certificate);
 
-        endpoint.register_inbound_connection(conn, &request.peer_id)?;
+        endpoint.register(conn, &request.peer_id)?;
 
         let local_peer = self.local_peer.as_ref().ok_or_else(|| {
             CoreError::Connection("received connection request without local identity".to_string())
@@ -622,14 +619,14 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = Arc::new(QuicEndpoint::new(0, "server-peer", server_store)?);
-            let client = Arc::new(QuicEndpoint::new(0, "client-peer", client_store)?);
+            let server = Arc::new(Endpoint::create(server_store, "server-peer", 0)?);
+            let client = Arc::new(Endpoint::create(client_store, "client-peer", 0)?);
             let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr()?.port()));
 
             let accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (accept_res, connect_res) = tokio::join!(accept, connect);
 
@@ -750,8 +747,8 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = Arc::new(QuicEndpoint::new(0, "server-peer", server_store)?);
-            let client_endpoint = Arc::new(QuicEndpoint::new(0, "client-peer", client_store)?);
+            let server = Arc::new(Endpoint::create(server_store, "server-peer", 0)?);
+            let client_endpoint = Arc::new(Endpoint::create(client_store, "client-peer", 0)?);
             let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr()?.port()));
             let server_task = tokio::spawn(async move {
                 let _connection = server.accept().await?;
@@ -817,19 +814,19 @@ mod tests {
         rt.block_on(async {
             let dir = TempDir::new()?;
             let other_store = CertificateStore::load_or_create(&dir.path().join("other"))?;
-            let other = Arc::new(QuicEndpoint::new(0, "other-peer", other_store)?);
+            let other = Arc::new(Endpoint::create(other_store, "other-peer", 0)?);
 
             let mut server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             // Pin the wrong certificate for the client peer.
             server_store.trust_presented("client-peer", other.self_cert_der())?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = Arc::new(QuicEndpoint::new(0, "server-peer", server_store)?);
-            let client = Arc::new(QuicEndpoint::new(0, "client-peer", client_store)?);
+            let server = Arc::new(Endpoint::create(server_store, "server-peer", 0)?);
+            let client = Arc::new(Endpoint::create(client_store, "client-peer", 0)?);
             let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr()?.port()));
 
             let accept = server.accept();
-            let connect = client.connect(server_addr, "localhost");
+            let connect = client.dial(server_addr, "localhost");
             let (server_conn, client_conn) = tokio::join!(accept, connect);
             let server_conn = server_conn?;
             let client_conn = client_conn?;
@@ -876,15 +873,15 @@ mod tests {
         rt.block_on(async {
             let dir = TempDir::new()?;
             let other_store = CertificateStore::load_or_create(&dir.path().join("other"))?;
-            let other = Arc::new(QuicEndpoint::new(0, "other-peer", other_store)?);
+            let other = Arc::new(Endpoint::create(other_store, "other-peer", 0)?);
 
             let mut client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
             // Pin the wrong certificate for the server peer.
             client_store.trust_presented("server-peer", other.self_cert_der())?;
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
 
-            let server = Arc::new(QuicEndpoint::new(0, "server-peer", server_store)?);
-            let client = Arc::new(QuicEndpoint::new(0, "client-peer", client_store)?);
+            let server = Arc::new(Endpoint::create(server_store, "server-peer", 0)?);
+            let client = Arc::new(Endpoint::create(client_store, "client-peer", 0)?);
             let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr()?.port()));
 
             let server_responder = HandshakeResponder::new(Some(HandshakePeer::local(

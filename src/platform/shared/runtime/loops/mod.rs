@@ -8,7 +8,7 @@ pub(crate) use super::smoother::MovementSmoother;
 
 pub(crate) use super::ThreadContext;
 
-pub(crate) use super::super::quic::QuicEndpoint;
+pub(crate) use super::super::quic::Endpoint;
 #[allow(unused_imports)]
 pub(crate) use crate::events::{Event, PROTOCOL_VERSION, Packet};
 

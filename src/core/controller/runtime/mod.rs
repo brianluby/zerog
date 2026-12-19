@@ -41,7 +41,7 @@ pub(super) enum ControllerEvent {
         discovered: DiscoveredPeer,
         connected: crate::core::controller::peers::ConnectedPeer,
         certificate: Vec<u8>,
-        connection: std::sync::Arc<crate::quic::PeerConnection>,
+        connection: std::sync::Arc<crate::quic::TrackedConnection>,
         attempt: Instant,
     },
     Discovery(DiscoveryEvent),

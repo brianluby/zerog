@@ -157,7 +157,7 @@ impl RunningController {
                 Ok(connected) => {
                     if peer.peer_id != connected.peer.peer_id {
                         if peers.dial_state(&peer.peer_id) != DialState::Connecting(attempt) {
-                            engine.close_duplicate_connection(
+                            engine.close_duplicate(
                                 connected.connection,
                                 b"connection cancelled",
                             );
@@ -171,7 +171,7 @@ impl RunningController {
                     // we are no longer in Connecting, drop the fresh
                     // connection instead of resurrecting pairing state.
                     if peers.dial_state(&connected.peer.peer_id) != DialState::Connecting(attempt) {
-                        engine.close_duplicate_connection(
+                        engine.close_duplicate(
                             connected.connection,
                             b"connection cancelled",
                         );
@@ -188,7 +188,7 @@ impl RunningController {
                             existing.direction,
                             ConnectedPeerDirection::Outbound,
                         ) {
-                            engine.close_duplicate_connection(
+                            engine.close_duplicate(
                                 Arc::clone(&connection),
                                 b"duplicate: existing session preferred",
                             );
@@ -211,7 +211,7 @@ impl RunningController {
                         if peers.dial_state(&connected_peer.peer_id)
                             != DialState::Connecting(attempt)
                         {
-                            engine.close_duplicate_connection(connection, b"connection cancelled");
+                            engine.close_duplicate(connection, b"connection cancelled");
                             return ControllerTaskEvent::None;
                         }
                         if controller_tx
@@ -225,21 +225,21 @@ impl RunningController {
                             .await
                             .is_err()
                         {
-                            engine.close_duplicate_connection(connection, b"controller stopped");
+                            engine.close_duplicate(connection, b"controller stopped");
                         }
                         return ControllerTaskEvent::None;
                     }
 
                     let connected_id = connected_peer.peer_id.clone();
                     if let Err(error) =
-                        engine.promote_connection(&connected_peer.peer_id, connection.clone())
+                        engine.promote(&connected_peer.peer_id, connection.clone())
                     {
                         tracing::warn!(
                             peer_id = %connected_peer.peer_id,
                             error = %error,
                             "failed to promote outbound connection"
                         );
-                        engine.close_duplicate_connection(
+                        engine.close_duplicate(
                             connection,
                             b"failed to promote outbound connection",
                         );
@@ -255,7 +255,7 @@ impl RunningController {
                     if let Err(error) =
                         Self::commit_outbound_peer(&peer, connected_peer, &engine, &peers, &updates)
                     {
-                        engine.close_duplicate_connection(
+                        engine.close_duplicate(
                             connection,
                             b"failed to register connected peer",
                         );

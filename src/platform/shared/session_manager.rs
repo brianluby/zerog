@@ -26,10 +26,10 @@ use crate::platform::shared::cursor_state::CursorState;
 use crate::platform::shared::layout_state::{
     LayoutState, RuntimeContact, runtime_contacts_for_peers,
 };
-use crate::platform::shared::runtime::{NetworkState, join_runtime_threads, spawn_runtime_threads};
+use crate::platform::shared::runtime::{PeerTraffic, join_runtime_threads, spawn_runtime_threads};
 use crate::platform::shared::transition::TransitionState;
 use crate::platform::{DisplayBounds, DisplayManager, EventInjection, PeerEdge, TransferMode};
-use crate::quic::PeerConnection;
+use crate::quic::TrackedConnection;
 
 pub(crate) use super::runtime::RuntimeConfig;
 
@@ -48,7 +48,7 @@ struct PeerRecord {
 
 struct RunningState {
     config: RuntimeConfig,
-    network: Arc<NetworkState>,
+    network: Arc<PeerTraffic>,
     cursor: Arc<CursorState>,
     transition: Arc<TransitionState>,
     clipboard_sync: Option<Arc<ClipboardSync>>,
@@ -133,7 +133,7 @@ impl SessionManager {
 
     pub(crate) fn configure_runtime(
         &self,
-        endpoint: Arc<crate::platform::shared::quic::QuicEndpoint>,
+        endpoint: Arc<crate::platform::shared::quic::Endpoint>,
         batch_window_us: u64,
         max_events_per_packet: usize,
         movement_cadence_us: u64,
@@ -254,7 +254,7 @@ impl SessionManager {
             .clone()
     }
 
-    pub(crate) fn runtime_network(&self) -> Option<Arc<NetworkState>> {
+    pub(crate) fn runtime_network(&self) -> Option<Arc<PeerTraffic>> {
         self.state.lock().ok().and_then(|state| {
             state
                 .running
@@ -323,7 +323,7 @@ impl SessionManager {
             )
         };
 
-        let (network, session_event_rx) = NetworkState::new(&config, self.source_marker)?;
+        let (network, session_event_rx) = PeerTraffic::new(&config, self.source_marker)?;
         let network = Arc::new(network);
         if self.cursor.mode() != TransferMode::LocalControl {
             self.cursor
@@ -462,7 +462,7 @@ impl SessionManager {
             .cursor
             .transition_to_local_control(self.injection.as_ref(), None)
             .err();
-        running.network.shutdown_endpoint();
+        running.network.shutdown();
         if let Err(err) = join_runtime_threads(running.threads)
             && stop_error.is_none()
         {
@@ -569,7 +569,7 @@ impl crate::core::platform::SessionEngine for SessionManager {
 
     fn configure_runtime(
         &self,
-        endpoint: Arc<crate::platform::shared::quic::QuicEndpoint>,
+        endpoint: Arc<crate::platform::shared::quic::Endpoint>,
         batch_window_us: u64,
         max_events_per_packet: usize,
         movement_cadence_us: u64,
@@ -603,8 +603,8 @@ impl crate::core::platform::SessionEngine for SessionManager {
             .ok_or_else(|| anyhow!("network runtime is not active"))?;
         let update = self.add_local_layout_origin(update);
         network.set_current_layout_update(Some(update.clone()));
-        network.flush_pending_input_now()?;
-        network.broadcast_packet(vec![Event::LayoutUpdate(update)])?;
+        network.flush_batch_now()?;
+        network.broadcast(vec![Event::LayoutUpdate(update)])?;
         Ok(())
     }
 
@@ -689,19 +689,19 @@ impl crate::core::platform::SessionEngine for SessionManager {
 
     fn get_peer_runtime_state(&self) -> Vec<PeerRuntimeStateSnapshot> {
         self.runtime_network()
-            .map(|network| network.get_peer_runtime_state())
+            .map(|network| network.peer_listing())
             .unwrap_or_default()
     }
 
-    fn close_duplicate_connection(&self, conn: Arc<PeerConnection>, reason: &[u8]) {
+    fn close_duplicate(&self, conn: Arc<TrackedConnection>, reason: &[u8]) {
         if let Some(network) = self.runtime_network() {
-            network.endpoint().close_duplicate_connection(&conn, reason);
+            network.endpoint().close_duplicate(&conn, reason);
         }
     }
 
-    fn promote_connection(&self, peer_id: &str, conn: Arc<PeerConnection>) -> Result<()> {
+    fn promote(&self, peer_id: &str, conn: Arc<TrackedConnection>) -> Result<()> {
         if let Some(network) = self.runtime_network() {
-            network.endpoint().promote_connection(peer_id, &conn)?;
+            network.endpoint().promote(peer_id, &conn)?;
             network.register_conn_addr(conn.addr(), peer_id);
         }
         Ok(())
@@ -768,9 +768,9 @@ impl crate::core::platform::SessionEngine for SessionManager {
                 .unwrap_or_default();
             let events = vec![Event::PairingPending { peer_id: local_id }];
             if let Some(conn) = running.network.connection_for_addr(addr) {
-                let _ = running.network.send_packet_on_connection_blocking(&conn, events);
+                let _ = running.network.send_on_blocking(&conn, events);
             } else {
-                let _ = running.network.send_packet_to(addr, events);
+                let _ = running.network.send_to(addr, events);
             }
         }
         Ok(())
@@ -786,9 +786,9 @@ impl crate::core::platform::SessionEngine for SessionManager {
                 .unwrap_or_default();
             let events = vec![Event::PairingApproved { peer_id: local_id }];
             if let Some(conn) = running.network.connection_for_addr(addr) {
-                let _ = running.network.send_packet_on_connection_blocking(&conn, events);
+                let _ = running.network.send_on_blocking(&conn, events);
             } else {
-                let _ = running.network.send_packet_to(addr, events);
+                let _ = running.network.send_to(addr, events);
             }
         }
         Ok(())
@@ -819,8 +819,8 @@ impl SessionManager {
                 // No session record yet (e.g. outbound pairing pending whose
                 // QUIC connection was already promoted). Still drop any
                 // canonical endpoint connection so Cancel actually closes it.
-                running.network.endpoint().remove_connection(peer_id);
-                running.network.clear_conn_addr_for_peer(peer_id);
+                running.network.endpoint().remove_for_peer(peer_id);
+                running.network.clear_conn_addrs(peer_id);
                 running.network.remove_peer(peer_id);
             }
             return Ok(());
@@ -861,12 +861,12 @@ impl SessionManager {
                     std::thread::sleep(DISCONNECT_NOTIFY_GRACE);
                 }
             }
-            running.network.endpoint().remove_connection(peer_id);
+            running.network.endpoint().remove_for_peer(peer_id);
             running
                 .network
                 .endpoint()
-                .remove_connection_by_addr(record.addr);
-            running.network.clear_conn_addr_for_peer(peer_id);
+                .remove_by_addr(record.addr);
+            running.network.clear_conn_addrs(peer_id);
             running.network.remove_peer(peer_id);
             self.replace_runtime_layout(&state, running.network.active_target());
         }
@@ -882,7 +882,7 @@ impl SessionManager {
 }
 
 fn notify_peer_disconnected(
-    network: &NetworkState,
+    network: &PeerTraffic,
     addr: SocketAddr,
     local_peer: &PeerRefSnapshot,
 ) -> bool {
@@ -891,9 +891,9 @@ fn notify_peer_disconnected(
         peer_name: local_peer.name.clone(),
     }];
     let result = if let Some(conn) = network.connection_for_addr(addr) {
-        network.send_packet_on_connection_blocking(&conn, events)
+        network.send_on_blocking(&conn, events)
     } else {
-        network.send_packet_to(addr, events)
+        network.send_to(addr, events).map(|_| ())
     };
     if let Err(error) = result {
         tracing::warn!(peer_addr = %addr, error = %error, "failed to send disconnect notification");
@@ -903,7 +903,7 @@ fn notify_peer_disconnected(
 }
 
 fn notify_peer_unpaired(
-    network: &NetworkState,
+    network: &PeerTraffic,
     addr: SocketAddr,
     local_peer: &PeerRefSnapshot,
 ) -> bool {
@@ -912,9 +912,9 @@ fn notify_peer_unpaired(
         peer_name: local_peer.name.clone(),
     }];
     let result = if let Some(conn) = network.connection_for_addr(addr) {
-        network.send_packet_on_connection_blocking(&conn, events)
+        network.send_on_blocking(&conn, events)
     } else {
-        network.send_packet_to(addr, events)
+        network.send_to(addr, events).map(|_| ())
     };
     if let Err(error) = result {
         tracing::warn!(peer_addr = %addr, error = %error, "failed to send unpair notification");

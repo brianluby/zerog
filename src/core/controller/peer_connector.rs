@@ -3,11 +3,11 @@ use super::{CoreError, CoreResult};
 use crate::core::discovery::DiscoveredPeer;
 use crate::core::handshake::{HandshakeClient, HandshakeConnection, HandshakePeer};
 use crate::core::platform::DisplayBounds;
-use crate::quic::{PeerConnection, QuicEndpoint};
+use crate::quic::{TrackedConnection, Endpoint};
 use std::sync::Arc;
 pub(super) struct ConnectedPeerConnection {
     pub(super) peer: ConnectedPeer,
-    pub(super) connection: Arc<PeerConnection>,
+    pub(super) connection: Arc<TrackedConnection>,
     /// Certificate presented by the remote during the QUIC/TLS handshake.
     pub(super) certificate: Vec<u8>,
     /// Whether `certificate` already matched a pinned fingerprint for the peer.
@@ -23,7 +23,7 @@ pub(super) struct PeerConnector {
 
 impl PeerConnector {
     pub(super) fn new(
-        quic_endpoint: Arc<QuicEndpoint>,
+        quic_endpoint: Arc<Endpoint>,
         local_peer_id: String,
         local_name: String,
         local_display_bounds: Option<DisplayBounds>,
@@ -176,10 +176,10 @@ mod tests {
         crate::install_crypto_provider();
         let cert_dir = TempDir::new().unwrap();
         let endpoint = Arc::new(
-            QuicEndpoint::new(
-                0,
-                "local-peer",
+            Endpoint::create(
                 CertificateStore::load_or_create(cert_dir.path()).unwrap(),
+                "local-peer",
+                0,
             )
             .unwrap(),
         );
@@ -226,7 +226,7 @@ mod tests {
 
         let server_dir = TempDir::new().unwrap();
         let server_store = CertificateStore::load_or_create(server_dir.path()).unwrap();
-        let server_endpoint = Arc::new(QuicEndpoint::new(0, "peer-b", server_store).unwrap());
+        let server_endpoint = Arc::new(Endpoint::create(server_store, "peer-b", 0).unwrap());
         let server_port = server_endpoint.local_addr().unwrap().port();
         let server_addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, server_port));
         let server_responder = crate::core::handshake::HandshakeResponder::new(Some(
@@ -268,18 +268,18 @@ mod tests {
         let connector = test_connector();
         let certs = TempDir::new().unwrap();
         let wrong_endpoint = Arc::new(
-            QuicEndpoint::new(
-                0,
-                "wrong-peer",
+            Endpoint::create(
                 CertificateStore::load_or_create(&certs.path().join("wrong")).unwrap(),
+                "wrong-peer",
+                0,
             )
             .unwrap(),
         );
         let right_endpoint = Arc::new(
-            QuicEndpoint::new(
-                0,
-                "peer-b",
+            Endpoint::create(
                 CertificateStore::load_or_create(&certs.path().join("right")).unwrap(),
+                "peer-b",
+                0,
             )
             .unwrap(),
         );
@@ -344,7 +344,7 @@ mod tests {
         let server_dir = TempDir::new().unwrap();
         let server_store = CertificateStore::load_or_create(server_dir.path()).unwrap();
         let server_endpoint =
-            Arc::new(QuicEndpoint::new(0, "direct-remote", server_store).unwrap());
+            Arc::new(Endpoint::create(server_store, "direct-remote", 0).unwrap());
         let server_port = server_endpoint.local_addr().unwrap().port();
         let server_addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, server_port));
         let server_responder = crate::core::handshake::HandshakeResponder::new(Some(

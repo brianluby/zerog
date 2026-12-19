@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::core::config;
-use crate::core::discovery::{Discovery, DiscoveryState, PeerInfo};
+use crate::core::discovery::{Discovery, DiscoveryState, PeerRecord};
 use crate::platform::{PeerEdge, RuntimeEngine};
 
 use super::discovery_helpers;
@@ -150,7 +150,7 @@ pub(crate) fn run_phase4_list(listen_port: u16) -> Result<()> {
     discovery.stop();
 
     // Get peers from state - now filtering by hostname instead of peer_id
-    let peers: Vec<PeerInfo> = state.snapshot(Instant::now()).into_iter().collect();
+    let peers: Vec<PeerRecord> = state.snapshot(Instant::now()).into_iter().collect();
 
     discovery_helpers::print_peer_list(peers);
     Ok(())

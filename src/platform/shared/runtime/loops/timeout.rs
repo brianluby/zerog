@@ -6,7 +6,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use super::super::super::topology::recovery_point;
-use super::{MovementSmoother, QuicEndpoint, ThreadContext};
+use super::{MovementSmoother, Endpoint, ThreadContext};
 
 pub(crate) const PEER_TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const HANDOFF_ACK_WARN_US: u64 = 500_000;
@@ -14,7 +14,7 @@ const HANDOFF_TIMEOUT_US: u64 = 1_500_000;
 
 pub(crate) fn run_timeout_check(
     ctx: &ThreadContext,
-    endpoint: &QuicEndpoint,
+    endpoint: &Endpoint,
     smoother: &mut MovementSmoother,
 ) {
     let now_us = ctx.network.mono_us();
@@ -76,12 +76,12 @@ pub(crate) fn run_timeout_check(
             let resolved_peer_id = if !peer_id.is_empty() {
                 Some(peer_id.clone())
             } else {
-                ctx.network.peer_id_for_conn_addr(addr)
+                ctx.network.peer_id_for_addr(addr)
             };
             let canonical = resolved_peer_id
                 .as_deref()
-                .and_then(|id| endpoint.get_connection(id))
-                .or_else(|| endpoint.get_connection_by_addr(addr));
+                .and_then(|id| endpoint.connection_for_peer(id))
+                .or_else(|| endpoint.connection_for_addr(addr));
             let is_canonical = canonical
                 .as_ref()
                 .is_some_and(|registered| Arc::ptr_eq(registered, &conn));
@@ -90,12 +90,12 @@ pub(crate) fn run_timeout_check(
                 .is_some_and(|registered| !registered.is_closed());
 
             if !is_canonical && canonical_is_live {
-                endpoint.close_duplicate_connection(&conn, b"duplicate connection closed");
+                endpoint.close_duplicate(&conn, b"duplicate connection closed");
                 continue;
             }
 
             if !is_canonical && canonical.is_none() && resolved_peer_id.is_none() {
-                endpoint.close_duplicate_connection(&conn, b"unregistered connection closed");
+                endpoint.close_duplicate(&conn, b"unregistered connection closed");
                 continue;
             }
 
@@ -107,9 +107,9 @@ pub(crate) fn run_timeout_check(
             if let Some(sync) = ctx.transfer_sync.as_ref() {
                 sync.notify_peer_disconnected(resolved_peer_id.as_deref());
             }
-            endpoint.close_duplicate_connection(&conn, b"connection closed");
+            endpoint.close_duplicate(&conn, b"connection closed");
             if let Some(id) = resolved_peer_id {
-                ctx.network.emit_session_lost(&id);
+                ctx.network.publish_lost(&id);
             }
         }
     }
@@ -117,9 +117,9 @@ pub(crate) fn run_timeout_check(
     if ctx.cursor.mode().is_remote_control() {
         let active_target = ctx.network.active_target();
         let target_live = active_target.is_some_and(|addr| {
-            let ref_us = ctx.network.peer_timeout_reference_us(addr);
+            let ref_us = ctx.network.timeout_reference_us(addr);
             let conn_live = endpoint
-                .get_connection_by_addr(addr)
+                .connection_for_addr(addr)
                 .is_some_and(|conn| !conn.is_closed());
             conn_live
                 && ref_us > 0

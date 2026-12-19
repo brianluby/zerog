@@ -8,7 +8,7 @@ use crate::core::discovery::DiscoveryEvent;
 use crate::core::handshake::HandshakePeer;
 use crate::core::platform::engine::SessionEvent;
 use crate::events::LayoutUpdateEvent;
-use crate::quic::{PinCheck, QuicEndpoint, fingerprint_of};
+use crate::quic::{PinCheck, Endpoint, fingerprint_of};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 pub(super) struct PendingPairing {
     pub(super) name: String,
     pub(super) addr: std::net::SocketAddr,
-    pub(super) conn: Arc<crate::quic::PeerConnection>,
+    pub(super) conn: Arc<crate::quic::TrackedConnection>,
     pub(super) display_bounds: Option<crate::core::platform::DisplayBounds>,
     pub(super) display_rects: Vec<crate::core::platform::DisplayBounds>,
     pub(super) platform: Option<String>,
@@ -35,7 +35,7 @@ pub(super) struct ControllerLoop {
     pub(super) session: Arc<dyn crate::core::platform::SessionEngine>,
     pub(super) controller_tx: mpsc::Sender<ControllerEvent>,
     pub(super) background_tasks: JoinSet<ControllerTaskEvent>,
-    pub(super) endpoint: Arc<QuicEndpoint>,
+    pub(super) endpoint: Arc<Endpoint>,
     pub(super) pending_pairings: HashMap<String, PendingPairing>,
     pub(super) pending_outbound_pairings: HashMap<
         String,
@@ -54,7 +54,7 @@ pub(super) struct ControllerLoopInput {
     pub(super) controller_rx: mpsc::Receiver<ControllerEvent>,
     pub(super) shutdown_rx: oneshot::Receiver<()>,
     pub(super) shutdown_ack_tx: oneshot::Sender<()>,
-    pub(super) scan_endpoint: Arc<QuicEndpoint>,
+    pub(super) scan_endpoint: Arc<Endpoint>,
     pub(super) scan_local_peer: HandshakePeer,
     pub(super) scan_port: u16,
 }
@@ -145,7 +145,7 @@ impl ControllerLoop {
 
     fn start_subnet_scan(
         &mut self,
-        endpoint: Arc<QuicEndpoint>,
+        endpoint: Arc<Endpoint>,
         local_peer: HandshakePeer,
         port: u16,
     ) {
@@ -274,7 +274,7 @@ impl ControllerLoop {
                 // cancelled its request). Drop our inbound waiter and hide
                 // the dialog instead of leaving it pending forever.
                 if let Some(stale) = self.pending_pairings.remove(peer_id) {
-                    self.session.close_duplicate_connection(
+                    self.session.close_duplicate(
                         stale.conn,
                         b"pairing peer disconnected",
                     );
@@ -344,7 +344,7 @@ impl ControllerLoop {
                         peer_id = %peer_id,
                         "inbound connection rejected: certificate fingerprint mismatch"
                     );
-                    let _ = self.session.close_duplicate_connection(
+                    let _ = self.session.close_duplicate(
                         Arc::clone(conn),
                         b"certificate verification failed",
                     );
@@ -379,7 +379,7 @@ impl ControllerLoop {
         if !is_paired && is_auto_connect {
             let _ = self
                 .session
-                .close_duplicate_connection(Arc::clone(conn), b"peer unpaired");
+                .close_duplicate(Arc::clone(conn), b"peer unpaired");
             return;
         }
         // A fresh handshake while a pairing waiter lingers means the remote
@@ -387,14 +387,14 @@ impl ControllerLoop {
         // never cleared our inbound waiter). Replace the stale waiter so the
         // retry starts fresh instead of being rejected as a duplicate.
         if let Some(stale) = self.pending_pairings.remove(peer_id) {
-            self.session.close_duplicate_connection(
+            self.session.close_duplicate(
                 stale.conn,
                 b"pairing superseded by new attempt",
             );
         }
-        if let Err(error) = self.session.promote_connection(peer_id, Arc::clone(conn)) {
+        if let Err(error) = self.session.promote(peer_id, Arc::clone(conn)) {
             tracing::warn!(peer_id = %peer_id, error = %error, "failed to promote inbound pairing connection");
-            self.session.close_duplicate_connection(
+            self.session.close_duplicate(
                 Arc::clone(conn),
                 b"failed to promote pairing connection",
             );
@@ -490,7 +490,7 @@ impl ControllerLoop {
         }
 
         if !approved {
-            let _ = self.session.close_duplicate_connection(
+            let _ = self.session.close_duplicate(
                 pending.conn,
                 b"pairing rejected",
             );
@@ -521,7 +521,7 @@ impl ControllerLoop {
             .unwrap_or(crate::core::policies::DEFAULT_PORT);
         let primary_addr = std::net::SocketAddr::new(pending.addr.ip(), port);
 
-        let _ = self.session.promote_connection(peer_id, Arc::clone(&pending.conn));
+        let _ = self.session.promote(peer_id, Arc::clone(&pending.conn));
         let edge = self.peers.configured_edge(peer_id);
         let peer_ref = crate::core::api::PeerRefSnapshot {
             peer_id: peer_id.to_string(),
@@ -609,7 +609,7 @@ impl ControllerLoop {
             let peer_id = connected.peer_id.clone();
             if self.peers.dial_state(&peer_id) != DialState::Connecting(attempt) {
                 self.session
-                    .close_duplicate_connection(connection, b"connection cancelled");
+                    .close_duplicate(connection, b"connection cancelled");
                 return;
             }
             let name = connected.name.clone();
@@ -620,11 +620,11 @@ impl ControllerLoop {
             self.peers.set_pairing(&peer_id);
             if let Err(error) = self
                 .session
-                .promote_connection(&peer_id, Arc::clone(&connection))
+                .promote(&peer_id, Arc::clone(&connection))
             {
                 tracing::warn!(peer_id = %peer_id, error = %error, "failed to promote outbound pairing connection");
                 self.pending_outbound_pairings.remove(&peer_id);
-                self.session.close_duplicate_connection(
+                self.session.close_duplicate(
                     connection,
                     b"failed to promote pairing connection",
                 );

@@ -15,7 +15,7 @@ use crate::platform::{
     CapturedInputEvent, DisplayBounds, DisplayManager, EventCapture, EventInjection, PeerEdge,
     PermissionChecker, PlatformEngine, SessionEngine,
 };
-use crate::quic::PeerConnection;
+use crate::quic::TrackedConnection;
 use std::net::SocketAddr;
 
 use super::session_manager::SessionManager;
@@ -227,7 +227,7 @@ impl SessionEngine for RuntimeEngineImpl {
 
     fn configure_runtime(
         &self,
-        endpoint: Arc<crate::platform::shared::quic::QuicEndpoint>,
+        endpoint: Arc<crate::platform::shared::quic::Endpoint>,
         batch_window_us: u64,
         max_events_per_packet: usize,
         movement_cadence_us: u64,
@@ -286,12 +286,12 @@ impl SessionEngine for RuntimeEngineImpl {
         self.session.get_peer_runtime_state()
     }
 
-    fn close_duplicate_connection(&self, conn: Arc<PeerConnection>, reason: &[u8]) {
-        self.session.close_duplicate_connection(conn, reason)
+    fn close_duplicate(&self, conn: Arc<TrackedConnection>, reason: &[u8]) {
+        self.session.close_duplicate(conn, reason)
     }
 
-    fn promote_connection(&self, peer_id: &str, conn: Arc<PeerConnection>) -> Result<()> {
-        self.session.promote_connection(peer_id, conn)
+    fn promote(&self, peer_id: &str, conn: Arc<TrackedConnection>) -> Result<()> {
+        self.session.promote(peer_id, conn)
     }
 
     fn add_peer(

@@ -1,7 +1,7 @@
 use crate::core::platform::PlatformEngineTestExt;
 use crate::core::platform::engine::RuntimeContactSnapshot;
 use crate::events::Event;
-use crate::platform::shared::runtime::{is_input_event, process_network_event_internal};
+use crate::platform::shared::runtime::{event_is_input, process_network_event_internal};
 use crate::platform::{EventCapture, EventInjection, TransferMode};
 
 use super::{PlatformEngineImpl, RuntimeEngineImpl};
@@ -85,13 +85,13 @@ impl PlatformEngineTestExt for RuntimeEngineImpl {
             .ok_or_else(|| anyhow::anyhow!("network runtime is not active"))?;
 
         for event in events {
-            if is_input_event(&event) {
+            if event_is_input(&event) {
                 network.mark_input();
                 let capture_us = network.mono_us();
-                network.queue_input_event(event, capture_us)?;
+                network.queue_input(event, capture_us)?;
             } else {
-                network.flush_pending_input_now()?;
-                network.broadcast_packet(vec![event])?;
+                network.flush_batch_now()?;
+                network.broadcast(vec![event])?;
             }
         }
         Ok(())
@@ -126,14 +126,14 @@ impl PlatformEngineTestExt for RuntimeEngineImpl {
     fn close_connection_to(&self, peer_id: &str) {
         let network = self.session.runtime_network();
         if let Some(network) = network {
-            if let Some(conn) = network.endpoint().get_connection(peer_id) {
+            if let Some(conn) = network.endpoint().connection_for_peer(peer_id) {
                 conn.close(b"test partition");
                 return;
             }
             for addr in network.peer_addrs() {
                 if let Some(id) = network.peer_id_for_addr(addr)
                     && id == peer_id
-                    && let Some(conn) = network.endpoint().get_connection_by_addr(addr)
+                    && let Some(conn) = network.endpoint().connection_for_addr(addr)
                 {
                     conn.close(b"test partition");
                     return;
@@ -157,7 +157,7 @@ impl PlatformEngineTestExt for RuntimeEngineImpl {
     fn get_connection_count(&self, peer_id: &str) -> usize {
         let network = self.session.runtime_network();
         if let Some(network) = network
-            && let Some(conn) = network.endpoint().get_connection(peer_id)
+            && let Some(conn) = network.endpoint().connection_for_peer(peer_id)
         {
             return if conn.is_closed() { 0 } else { 1 };
         }

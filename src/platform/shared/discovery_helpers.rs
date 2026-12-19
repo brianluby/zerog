@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::core::discovery::{Discovery, DiscoveryEvent, DiscoveryState, PeerInfo};
+use crate::core::discovery::{Discovery, DiscoveryEvent, DiscoveryState, PeerRecord};
 
 /// Waits for a peer to appear in the mDNS discovery client.
 ///
@@ -17,7 +17,7 @@ pub(crate) fn wait_for_peer(
     port: u16,
     own_hostname: &str,
     preferred_peer_name: Option<&str>,
-) -> Result<PeerInfo> {
+) -> Result<PeerRecord> {
     let wait_step = Duration::from_millis(500);
     let max_wait = Duration::from_secs(30);
 
@@ -50,7 +50,7 @@ pub(crate) fn wait_for_peer(
                     }
                     if let Some(preferred) = preferred_peer_name {
                         if peer.hostname == preferred {
-                            return Ok(PeerInfo {
+                            return Ok(PeerRecord {
                                 peer_id: String::new(), // Unknown until the stream hello handshake
                                 name: peer.hostname.clone(),
                                 hostname: peer.hostname.clone(),
@@ -83,7 +83,7 @@ fn find_first_matching_peer(
     state: &DiscoveryState,
     own_hostname: &str,
     preferred_peer_name: Option<&str>,
-) -> Option<PeerInfo> {
+) -> Option<PeerRecord> {
     let now = Instant::now();
     let peers = state.snapshot(now);
 
@@ -104,11 +104,11 @@ fn find_first_matching_peer(
 }
 
 /// Alternative version that waits for any peer (no preference)
-pub(crate) fn wait_for_any_peer(port: u16, own_hostname: &str) -> Result<PeerInfo> {
+pub(crate) fn wait_for_any_peer(port: u16, own_hostname: &str) -> Result<PeerRecord> {
     wait_for_peer(port, own_hostname, None)
 }
 
-pub(crate) fn print_peer_list(mut peers: Vec<PeerInfo>) {
+pub(crate) fn print_peer_list(mut peers: Vec<PeerRecord>) {
     peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.addr.cmp(&b.addr)));
     if peers.is_empty() {
         println!("No peers discovered");
