@@ -7,5 +7,5 @@ pub use cert_store::{
     SelfCertificatePair, TrustOutcome, fingerprint_from_persisted, fingerprint_of,
     fingerprint_to_persisted, resolve_certificate_locations,
 };
-pub use connection::{PeerConnection, write_control_stream};
-pub use endpoint::{InboundMessage, QuicEndpoint, max_datagram_size};
+pub use connection::{TrackedConnection, write_control_stream};
+pub use endpoint::{Endpoint, InboundKind, InboundPacket, max_datagram_size};

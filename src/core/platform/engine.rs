@@ -26,7 +26,7 @@ use crate::core::platform::traits::{
     DisplayManager, EventCapture, EventInjection, PermissionChecker, ThroughputMetrics,
 };
 use crate::core::platform::types::{CapturedInputEvent, PeerEdge, TransferMode};
-use crate::quic::{PeerConnection, QuicEndpoint};
+use crate::quic::{TrackedConnection, Endpoint};
 
 /// Canonical peer-to-edge assignments derived from config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -99,7 +99,7 @@ pub enum SessionEvent {
         peer_id: String,
         name: String,
         addr: SocketAddr,
-        conn: Arc<PeerConnection>,
+        conn: Arc<TrackedConnection>,
         display_bounds: Option<crate::core::platform::types::DisplayBounds>,
         display_rects: Vec<crate::core::platform::types::DisplayBounds>,
         platform: Option<String>,
@@ -143,7 +143,7 @@ pub trait SessionEngine: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn configure_runtime(
         &self,
-        endpoint: Arc<QuicEndpoint>,
+        endpoint: Arc<Endpoint>,
         batch_window_us: u64,
         max_events_per_packet: usize,
         movement_cadence_us: u64,
@@ -243,10 +243,10 @@ pub trait SessionEngine: Send + Sync {
     /// Closes a duplicate connection to a peer gracefully during simultaneous-dial
     /// tie-breaking. Removes the connection from all registries so the timeout
     /// checker never sees it.
-    fn close_duplicate_connection(&self, _conn: Arc<PeerConnection>, _reason: &[u8]) {}
+    fn close_duplicate(&self, _conn: Arc<TrackedConnection>, _reason: &[u8]) {}
 
     /// Promotes an identified connection to the canonical connection for the peer.
-    fn promote_connection(&self, _peer_id: &str, _conn: Arc<PeerConnection>) -> Result<()> {
+    fn promote(&self, _peer_id: &str, _conn: Arc<TrackedConnection>) -> Result<()> {
         Ok(())
     }
 }

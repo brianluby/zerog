@@ -16,7 +16,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use super::cert_store::{CertificateStore, SelfCertificatePair};
-use super::connection::PeerConnection;
+use super::connection::TrackedConnection;
 
 const MAX_DATAGRAM_SIZE: usize = 1200;
 // Wire protocol identifier. Kept as "mouse-thing" so renamed builds still
@@ -28,12 +28,12 @@ const BIND_RETRY_DELAY_MS: u64 = 25;
 
 #[derive(Default)]
 struct ConnectionState {
-    connections: Vec<Arc<PeerConnection>>,
-    canonical_by_peer_id: HashMap<String, Arc<PeerConnection>>,
+    connections: Vec<Arc<TrackedConnection>>,
+    canonical_by_peer_id: HashMap<String, Arc<TrackedConnection>>,
 }
 
 impl ConnectionState {
-    fn add(&mut self, peer_conn: Arc<PeerConnection>) {
+    fn add(&mut self, peer_conn: Arc<TrackedConnection>) {
         if !self
             .connections
             .iter()
@@ -43,7 +43,7 @@ impl ConnectionState {
         }
     }
 
-    fn remove_specific(&mut self, peer_conn: &Arc<PeerConnection>) {
+    fn remove_specific(&mut self, peer_conn: &Arc<TrackedConnection>) {
         let peer_id = peer_conn.peer_id();
         if !peer_id.is_empty()
             && self
@@ -57,14 +57,14 @@ impl ConnectionState {
             .retain(|current| !Arc::ptr_eq(current, peer_conn));
     }
 
-    fn connection_for_addr(&self, addr: SocketAddr) -> Option<Arc<PeerConnection>> {
+    fn connection_for_addr(&self, addr: SocketAddr) -> Option<Arc<TrackedConnection>> {
         self.canonical_by_peer_id
             .values()
             .find(|connection| connection.addr() == addr && !connection.is_closed())
             .cloned()
     }
 
-    fn take_peer_connections(&mut self, peer_id: &str) -> Vec<Arc<PeerConnection>> {
+    fn take_peer_connections(&mut self, peer_id: &str) -> Vec<Arc<TrackedConnection>> {
         let mut removed = Vec::new();
         self.connections.retain(|connection| {
             let matches = connection.peer_id() == peer_id;
@@ -78,28 +78,42 @@ impl ConnectionState {
     }
 }
 
-#[derive(Debug)]
-pub enum InboundMessage {
-    Datagram(Arc<PeerConnection>, Vec<u8>),
-    Control(Arc<PeerConnection>, Vec<u8>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundKind {
+    Datagram,
+    Control,
 }
 
-pub struct QuicEndpoint {
+/// One packet received on a canonical connection, delivered to the single
+/// taker of the inbound receiver. `kind` distinguishes datagram from control
+/// stream traffic; decoding the bytes is the consumer's job.
+#[derive(Debug)]
+pub struct InboundPacket {
+    pub conn: Arc<TrackedConnection>,
+    pub bytes: Vec<u8>,
+    pub kind: InboundKind,
+}
+
+pub struct Endpoint {
     endpoint: Option<quinn::Endpoint>,
     cert_store: Arc<Mutex<CertificateStore>>,
     self_cert_der: Vec<u8>,
     self_peer_id: String,
     state: Mutex<ConnectionState>,
     shutting_down: AtomicBool,
-    inbound_tx: tokio::sync::mpsc::Sender<InboundMessage>,
-    inbound_rx: Mutex<Option<tokio::sync::mpsc::Receiver<InboundMessage>>>,
+    inbound_tx: tokio::sync::mpsc::Sender<InboundPacket>,
+    inbound_rx: Mutex<Option<tokio::sync::mpsc::Receiver<InboundPacket>>>,
 }
 
-impl QuicEndpoint {
+impl Endpoint {
     fn ep(&self) -> &quinn::Endpoint {
         self.endpoint.as_ref().expect("endpoint already closed")
     }
-    pub fn new(port: u16, peer_id: &str, mut cert_store: CertificateStore) -> Result<Self> {
+    pub fn create(
+        mut cert_store: CertificateStore,
+        peer_id: &str,
+        port: u16,
+    ) -> Result<Self> {
         let runtime_handle = quic_runtime_handle();
 
         let self_pair = cert_store
@@ -161,12 +175,12 @@ impl QuicEndpoint {
         })
     }
 
-    pub fn take_inbound_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
+    pub fn take_inbound_receiver(&self) -> Option<tokio::sync::mpsc::Receiver<InboundPacket>> {
         self.inbound_rx.lock().unwrap().take()
     }
 
-    fn spawn_connection_readers(&self, peer_conn: &Arc<PeerConnection>) {
-        if peer_conn.mark_readers_spawned() {
+    fn spawn_connection_readers(&self, peer_conn: &Arc<TrackedConnection>) {
+        if peer_conn.mark_readers_started() {
             return;
         }
 
@@ -177,7 +191,11 @@ impl QuicEndpoint {
                 match conn_datagram.recv_datagram().await {
                     Ok(data) => {
                         if tx_datagram
-                            .send(InboundMessage::Datagram(Arc::clone(&conn_datagram), data))
+                            .send(InboundPacket {
+                                conn: Arc::clone(&conn_datagram),
+                                bytes: data,
+                                kind: InboundKind::Datagram,
+                            })
                             .await
                             .is_err()
                         {
@@ -196,7 +214,11 @@ impl QuicEndpoint {
                 match conn_control.recv_control().await {
                     Ok(data) => {
                         if tx_control
-                            .send(InboundMessage::Control(Arc::clone(&conn_control), data))
+                            .send(InboundPacket {
+                                conn: Arc::clone(&conn_control),
+                                bytes: data,
+                                kind: InboundKind::Control,
+                            })
                             .await
                             .is_err()
                         {
@@ -215,11 +237,11 @@ impl QuicEndpoint {
         });
     }
 
-    pub async fn connect(
+    pub async fn dial(
         &self,
         addr: SocketAddr,
         server_name: &str,
-    ) -> Result<Arc<PeerConnection>> {
+    ) -> Result<Arc<TrackedConnection>> {
         debug!(server_name = %server_name, addr = %addr, "initiating QUIC connection");
 
         let conn = self
@@ -229,16 +251,16 @@ impl QuicEndpoint {
             .await
             .map_err(|e| anyhow!("connection failed: {}", e))?;
 
-        let peer_conn = Arc::new(PeerConnection::new(conn));
+        let peer_conn = Arc::new(TrackedConnection::new(conn));
         self.state.lock().unwrap().add(Arc::clone(&peer_conn));
 
         info!(addr = %addr, "QUIC connection established");
         Ok(peer_conn)
     }
 
-    pub async fn accept(&self) -> Result<Arc<PeerConnection>> {
-        let incoming = self.accept_incoming().await?;
-        self.complete_incoming(incoming).await
+    pub async fn accept(&self) -> Result<Arc<TrackedConnection>> {
+        let incoming = self.next_arrival().await?;
+        self.complete_arrival(incoming).await
     }
 
     /// Returns the next inbound handshake attempt as soon as its first flight
@@ -246,20 +268,20 @@ impl QuicEndpoint {
     /// serve many peers must use this and complete each attempt in its own
     /// task: awaiting the full handshake here head-of-line-blocks every other
     /// inbound attempt behind one slow or abandoned handshake.
-    pub async fn accept_incoming(&self) -> Result<quinn::Incoming> {
+    pub async fn next_arrival(&self) -> Result<quinn::Incoming> {
         self.ep()
             .accept()
             .await
             .context("endpoint closed while waiting for incoming connection")
     }
 
-    /// Drives a handshake previously obtained with [`accept_incoming`] to
+    /// Drives a handshake previously obtained with [`next_arrival`] to
     /// completion. A vanished peer fails here on its own without delaying any
     /// other attempt.
-    pub async fn complete_incoming(
+    pub async fn complete_arrival(
         &self,
         incoming: quinn::Incoming,
-    ) -> Result<Arc<PeerConnection>> {
+    ) -> Result<Arc<TrackedConnection>> {
         let remote_addr = incoming.remote_address();
         debug!(addr = %remote_addr, "accepting incoming QUIC connection");
 
@@ -267,61 +289,27 @@ impl QuicEndpoint {
             .await
             .map_err(|e| anyhow!("handshake failed: {}", e))?;
 
-        let peer_conn = Arc::new(PeerConnection::new(conn));
+        let peer_conn = Arc::new(TrackedConnection::new(conn));
         self.state.lock().unwrap().add(Arc::clone(&peer_conn));
 
         info!(addr = %remote_addr, "QUIC connection accepted (pending peer identification)");
         Ok(peer_conn)
     }
 
-    /// Records an accepted inbound connection once the remote peer_id is known.
-    pub fn register_inbound_connection(
-        &self,
-        peer_conn: &Arc<PeerConnection>,
-        peer_id: &str,
-    ) -> Result<()> {
-        self.register_identified_connection(peer_conn, peer_id)
-    }
-
-    /// Records an outbound connection once the handshake has identified the peer.
-    pub fn register_outbound_connection(
-        &self,
-        peer_conn: &Arc<PeerConnection>,
-        peer_id: &str,
-    ) -> Result<()> {
-        self.register_identified_connection(peer_conn, peer_id)
-    }
-
     /// Closes a failed or timed-out connection attempt and clears any transient mappings.
-    pub fn abort_connection_attempt(&self, peer_conn: &Arc<PeerConnection>, reason: &[u8]) {
+    pub fn abort_attempt(&self, peer_conn: &Arc<TrackedConnection>, reason: &[u8]) {
         self.close_connection(peer_conn, reason);
     }
 
-    pub fn identify_connection(
+    /// Identifies a connection and registers it: it becomes canonical (and
+    /// its readers start) only if no live canonical connection exists for
+    /// the peer; otherwise it stays a tracked duplicate.
+    pub fn register(
         &self,
-        peer_conn: &Arc<PeerConnection>,
+        peer_conn: &Arc<TrackedConnection>,
         peer_id: &str,
     ) -> Result<()> {
-        if peer_id.is_empty() {
-            return Err(anyhow!("cannot identify connection with an empty peer_id"));
-        }
-        if !peer_conn.set_peer_id(peer_id.to_string()) {
-            return Err(anyhow!(
-                "connection at {} is already identified as {}",
-                peer_conn.addr(),
-                peer_conn.peer_id()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Registers an inbound connection after peer identification.
-    fn register_identified_connection(
-        &self,
-        peer_conn: &Arc<PeerConnection>,
-        peer_id: &str,
-    ) -> Result<()> {
-        self.identify_connection(peer_conn, peer_id)?;
+        peer_conn.identify(peer_id)?;
         let mut state = self.state.lock().unwrap();
         state.add(Arc::clone(peer_conn));
         let current_is_live = state
@@ -342,7 +330,7 @@ impl QuicEndpoint {
         Ok(())
     }
 
-    pub fn get_connection(&self, peer_id: &str) -> Option<Arc<PeerConnection>> {
+    pub fn connection_for_peer(&self, peer_id: &str) -> Option<Arc<TrackedConnection>> {
         self.state
             .lock()
             .unwrap()
@@ -351,11 +339,11 @@ impl QuicEndpoint {
             .cloned()
     }
 
-    pub fn get_connection_by_addr(&self, addr: SocketAddr) -> Option<Arc<PeerConnection>> {
+    pub fn connection_for_addr(&self, addr: SocketAddr) -> Option<Arc<TrackedConnection>> {
         self.state.lock().unwrap().connection_for_addr(addr)
     }
 
-    pub fn is_canonical_connection(&self, peer_conn: &Arc<PeerConnection>) -> bool {
+    pub fn is_primary(&self, peer_conn: &Arc<TrackedConnection>) -> bool {
         let peer_id = peer_conn.peer_id();
         !peer_id.is_empty()
             && self
@@ -367,7 +355,7 @@ impl QuicEndpoint {
                 .is_some_and(|current| Arc::ptr_eq(current, peer_conn))
     }
 
-    pub fn remove_connection(&self, peer_id: &str) {
+    pub fn remove_for_peer(&self, peer_id: &str) {
         let connections = self.state.lock().unwrap().take_peer_connections(peer_id);
         for connection in connections {
             connection.close(b"peer removed");
@@ -377,14 +365,14 @@ impl QuicEndpoint {
 
     /// Closes one specific duplicate connection and removes only that connection
     /// from the registries. Used during simultaneous-dial tie-breaking.
-    pub fn close_duplicate_connection(&self, peer_conn: &Arc<PeerConnection>, reason: &[u8]) {
+    pub fn close_duplicate(&self, peer_conn: &Arc<TrackedConnection>, reason: &[u8]) {
         self.close_connection(peer_conn, reason);
     }
 
     /// Promotes an already identified connection to be the canonical connection
     /// for the peer. Used when an accepted inbound session wins duplicate resolution.
-    pub fn promote_connection(&self, peer_id: &str, peer_conn: &Arc<PeerConnection>) -> Result<()> {
-        self.identify_connection(peer_conn, peer_id)?;
+    pub fn promote(&self, peer_id: &str, peer_conn: &Arc<TrackedConnection>) -> Result<()> {
+        peer_conn.identify(peer_id)?;
         if peer_conn.is_closed() {
             return Err(anyhow!(
                 "cannot promote closed connection at {}",
@@ -422,7 +410,7 @@ impl QuicEndpoint {
     /// # Returns
     /// * `Some(peer_id)` - The peer_id of the removed connection
     /// * `None` - No connection found for this address
-    pub fn remove_connection_by_addr(&self, addr: SocketAddr) -> Option<String> {
+    pub fn remove_by_addr(&self, addr: SocketAddr) -> Option<String> {
         let mut state = self.state.lock().unwrap();
         let conn = state.connection_for_addr(addr)?;
         let peer_id = conn.peer_id();
@@ -433,11 +421,11 @@ impl QuicEndpoint {
         Some(peer_id)
     }
 
-    pub fn all_connections(&self) -> Vec<Arc<PeerConnection>> {
+    pub fn all_connections(&self) -> Vec<Arc<TrackedConnection>> {
         self.state.lock().unwrap().connections.clone()
     }
 
-    pub fn prune_closed_connections(&self) {
+    pub fn prune_closed(&self) {
         let mut state = self.state.lock().unwrap();
         state
             .connections
@@ -487,8 +475,8 @@ impl QuicEndpoint {
     }
 }
 
-impl QuicEndpoint {
-    fn close_connection(&self, peer_conn: &Arc<PeerConnection>, reason: &[u8]) {
+impl Endpoint {
+    fn close_connection(&self, peer_conn: &Arc<TrackedConnection>, reason: &[u8]) {
         peer_conn.close(reason);
         self.state.lock().unwrap().remove_specific(peer_conn);
     }
@@ -558,7 +546,7 @@ impl quinn::Runtime for BoundTokioRuntime {
     }
 }
 
-impl Drop for QuicEndpoint {
+impl Drop for Endpoint {
     fn drop(&mut self) {
         if !self.shutting_down.swap(true, Ordering::Relaxed) {
             info!("closing QUIC endpoint (drop)");
@@ -776,7 +764,7 @@ pub const fn max_datagram_size() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{InboundMessage, QuicEndpoint, bind_udp_socket_with_retry};
+    use super::{Endpoint, InboundKind, bind_udp_socket_with_retry};
     use crate::platform::shared::quic::CertificateStore;
     use crate::platform::shared::quic::max_datagram_size;
     use anyhow::Result;
@@ -804,20 +792,12 @@ mod tests {
             .build()?;
         rt.block_on(async {
             let certs = TempDir::new()?;
-            let server = QuicEndpoint::new(
-                0,
-                "server",
-                CertificateStore::load_or_create(&certs.path().join("server"))?,
-            )?;
-            let client = QuicEndpoint::new(
-                0,
-                "client",
-                CertificateStore::load_or_create(&certs.path().join("client"))?,
-            )?;
+            let server = Endpoint::create(CertificateStore::load_or_create(&certs.path().join("server"))?, "server", 0)?;
+            let client = Endpoint::create(CertificateStore::load_or_create(&certs.path().join("client"))?, "client", 0)?;
             let port = server.local_addr()?.port();
             let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
             let (inbound, outbound) =
-                tokio::join!(server.accept(), client.connect(addr, "localhost"));
+                tokio::join!(server.accept(), client.dial(addr, "localhost"));
             drop(inbound?);
             drop(outbound?);
             server.close();
@@ -825,11 +805,7 @@ mod tests {
             drop(server);
             drop(client);
 
-            let restarted = QuicEndpoint::new(
-                port,
-                "server",
-                CertificateStore::load_or_create(&certs.path().join("server"))?,
-            )?;
+            let restarted = Endpoint::create(CertificateStore::load_or_create(&certs.path().join("server"))?, "server", port)?;
             assert_eq!(restarted.local_addr()?.port(), port);
             Ok(())
         })
@@ -849,8 +825,8 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -859,7 +835,7 @@ mod tests {
             let accept = tokio::time::timeout(std::time::Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
 
             let (accept_res, connect_res) = tokio::join!(accept, connect);
@@ -884,8 +860,8 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -894,7 +870,7 @@ mod tests {
             let accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (accept_res, connect_res) = tokio::join!(accept, connect);
 
@@ -925,8 +901,8 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -935,7 +911,7 @@ mod tests {
             let accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (accept_res, connect_res) = tokio::join!(accept, connect);
 
@@ -983,8 +959,8 @@ mod tests {
             let dir = TempDir::new()?;
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let mut inbound = server
                 .take_inbound_receiver()
                 .expect("server inbound receiver should be available");
@@ -996,13 +972,13 @@ mod tests {
             let accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (accept_res, connect_res) = tokio::join!(accept, connect);
             let server_conn = accept_res??;
             let client_conn = connect_res??;
-            server.register_inbound_connection(&server_conn, "client")?;
-            client.register_outbound_connection(&client_conn, "server")?;
+            server.register(&server_conn, "client")?;
+            client.register(&client_conn, "server")?;
 
             let payload = b"first-control-message".to_vec();
             client_conn.send_control(payload.clone()).await?;
@@ -1010,13 +986,9 @@ mod tests {
                 .await?
                 .expect("server inbound channel should remain open");
 
-            match received {
-                InboundMessage::Control(connection, data) => {
-                    assert_eq!(connection.peer_id(), "client");
-                    assert_eq!(data, payload);
-                }
-                InboundMessage::Datagram(_, _) => panic!("expected reliable control message"),
-            }
+            assert_eq!(received.kind, InboundKind::Control);
+            assert_eq!(received.conn.peer_id(), "client");
+            assert_eq!(received.bytes, payload);
             Ok::<(), anyhow::Error>(())
         })
     }
@@ -1035,8 +1007,8 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -1045,7 +1017,7 @@ mod tests {
             let accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (accept_res, connect_res) = tokio::join!(accept, connect);
 
@@ -1073,8 +1045,8 @@ mod tests {
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
 
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -1083,7 +1055,7 @@ mod tests {
             let accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (accept_res, connect_res) = tokio::join!(accept, connect);
 
@@ -1092,14 +1064,14 @@ mod tests {
 
             assert!(client_conn.peer_id().is_empty());
             assert!(
-                client.get_connection_by_addr(server_addr).is_none(),
+                client.connection_for_addr(server_addr).is_none(),
                 "outbound connection should not be exposed before peer identification"
             );
 
-            client.register_outbound_connection(&client_conn, "server")?;
+            client.register(&client_conn, "server")?;
 
             assert_eq!(client_conn.peer_id(), "server");
-            assert!(client.get_connection("server").is_some());
+            assert!(client.connection_for_peer("server").is_some());
 
             Ok::<(), anyhow::Error>(())
         })
@@ -1118,8 +1090,8 @@ mod tests {
             let dir = TempDir::new()?;
             let server_store = CertificateStore::load_or_create(&dir.path().join("server"))?;
             let client_store = CertificateStore::load_or_create(&dir.path().join("client"))?;
-            let server = QuicEndpoint::new(0, "server", server_store)?;
-            let client = QuicEndpoint::new(0, "client", client_store)?;
+            let server = Endpoint::create(server_store, "server", 0)?;
+            let client = Endpoint::create(client_store, "client", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -1128,35 +1100,35 @@ mod tests {
             let first_accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let first_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (first_accept_res, first_connect_res) = tokio::join!(first_accept, first_connect);
             let _first_server_conn = first_accept_res??;
             let first_client_conn = first_connect_res??;
-            client.register_outbound_connection(&first_client_conn, "server")?;
+            client.register(&first_client_conn, "server")?;
 
             let second_accept = tokio::time::timeout(Duration::from_secs(2), server.accept());
             let second_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                client.connect(server_addr, "localhost"),
+                client.dial(server_addr, "localhost"),
             );
             let (second_accept_res, second_connect_res) =
                 tokio::join!(second_accept, second_connect);
             let _second_server_conn = second_accept_res??;
             let second_client_conn = second_connect_res??;
-            client.register_outbound_connection(&second_client_conn, "server")?;
+            client.register(&second_client_conn, "server")?;
 
             let primary = client
-                .get_connection("server")
+                .connection_for_peer("server")
                 .expect("first connection should remain primary");
             assert!(Arc::ptr_eq(&primary, &first_client_conn));
-            assert!(client.is_canonical_connection(&first_client_conn));
-            assert!(!client.is_canonical_connection(&second_client_conn));
+            assert!(client.is_primary(&first_client_conn));
+            assert!(!client.is_primary(&second_client_conn));
             assert_eq!(second_client_conn.peer_id(), "server");
             assert!(!second_client_conn.is_closed());
 
-            client.abort_connection_attempt(&second_client_conn, b"duplicate rejected");
-            assert!(client.get_connection("server").is_some());
+            client.abort_attempt(&second_client_conn, b"duplicate rejected");
+            assert!(client.connection_for_peer("server").is_some());
 
             Ok::<(), anyhow::Error>(())
         })
@@ -1176,8 +1148,8 @@ mod tests {
             let endpoint_a_store = CertificateStore::load_or_create(&dir.path().join("a"))?;
             let endpoint_b_store = CertificateStore::load_or_create(&dir.path().join("b"))?;
 
-            let endpoint_a = QuicEndpoint::new(0, "endpoint-a", endpoint_a_store)?;
-            let endpoint_b = QuicEndpoint::new(0, "endpoint-b", endpoint_b_store)?;
+            let endpoint_a = Endpoint::create(endpoint_a_store, "endpoint-a", 0)?;
+            let endpoint_b = Endpoint::create(endpoint_b_store, "endpoint-b", 0)?;
             let endpoint_a_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 endpoint_a.local_addr()?.port(),
@@ -1190,34 +1162,34 @@ mod tests {
             let first_accept = tokio::time::timeout(Duration::from_secs(2), endpoint_b.accept());
             let first_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                endpoint_a.connect(endpoint_b_addr, "localhost"),
+                endpoint_a.dial(endpoint_b_addr, "localhost"),
             );
             let (first_accept_res, first_connect_res) = tokio::join!(first_accept, first_connect);
             let established_inbound = first_accept_res??;
             let _established_outbound = first_connect_res??;
 
-            endpoint_b.register_inbound_connection(&established_inbound, "endpoint-a")?;
-            assert!(endpoint_b.get_connection("endpoint-a").is_some());
-            assert!(endpoint_b.get_connection_by_addr(endpoint_a_addr).is_some());
+            endpoint_b.register(&established_inbound, "endpoint-a")?;
+            assert!(endpoint_b.connection_for_peer("endpoint-a").is_some());
+            assert!(endpoint_b.connection_for_addr(endpoint_a_addr).is_some());
 
             let second_accept = tokio::time::timeout(Duration::from_secs(2), endpoint_a.accept());
             let second_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                endpoint_b.connect(endpoint_a_addr, "localhost"),
+                endpoint_b.dial(endpoint_a_addr, "localhost"),
             );
             let (second_accept_res, second_connect_res) =
                 tokio::join!(second_accept, second_connect);
             let _accepted_on_a = second_accept_res??;
             let failed_outbound_attempt = second_connect_res??;
 
-            endpoint_b.abort_connection_attempt(&failed_outbound_attempt, b"test abort");
+            endpoint_b.abort_attempt(&failed_outbound_attempt, b"test abort");
 
             assert!(
-                endpoint_b.get_connection("endpoint-a").is_some(),
+                endpoint_b.connection_for_peer("endpoint-a").is_some(),
                 "aborting the retry must not remove the established inbound connection"
             );
             assert!(
-                endpoint_b.get_connection_by_addr(endpoint_a_addr).is_some(),
+                endpoint_b.connection_for_addr(endpoint_a_addr).is_some(),
                 "address mapping for the established inbound connection must remain"
             );
 
@@ -1239,8 +1211,8 @@ mod tests {
             let endpoint_a_store = CertificateStore::load_or_create(&dir.path().join("a"))?;
             let endpoint_b_store = CertificateStore::load_or_create(&dir.path().join("b"))?;
 
-            let endpoint_a = QuicEndpoint::new(0, "endpoint-a", endpoint_a_store)?;
-            let endpoint_b = QuicEndpoint::new(0, "endpoint-b", endpoint_b_store)?;
+            let endpoint_a = Endpoint::create(endpoint_a_store, "endpoint-a", 0)?;
+            let endpoint_b = Endpoint::create(endpoint_b_store, "endpoint-b", 0)?;
             let endpoint_a_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 endpoint_a.local_addr()?.port(),
@@ -1253,33 +1225,33 @@ mod tests {
             let first_accept = tokio::time::timeout(Duration::from_secs(2), endpoint_b.accept());
             let first_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                endpoint_a.connect(endpoint_b_addr, "localhost"),
+                endpoint_a.dial(endpoint_b_addr, "localhost"),
             );
             let (first_accept_res, first_connect_res) = tokio::join!(first_accept, first_connect);
             let _accepted_on_b = first_accept_res??;
             let established_outbound = first_connect_res??;
-            endpoint_a.register_outbound_connection(&established_outbound, "endpoint-b")?;
+            endpoint_a.register(&established_outbound, "endpoint-b")?;
 
             let second_accept = tokio::time::timeout(Duration::from_secs(2), endpoint_a.accept());
             let second_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                endpoint_b.connect(endpoint_a_addr, "localhost"),
+                endpoint_b.dial(endpoint_a_addr, "localhost"),
             );
             let (second_accept_res, second_connect_res) =
                 tokio::join!(second_accept, second_connect);
             let accepted_inbound = second_accept_res??;
             let _outbound_from_b = second_connect_res??;
-            endpoint_a.register_inbound_connection(&accepted_inbound, "endpoint-b")?;
+            endpoint_a.register(&accepted_inbound, "endpoint-b")?;
 
-            endpoint_a.close_duplicate_connection(&accepted_inbound, b"duplicate rejected");
+            endpoint_a.close_duplicate(&accepted_inbound, b"duplicate rejected");
 
             let canonical = endpoint_a
-                .get_connection("endpoint-b")
+                .connection_for_peer("endpoint-b")
                 .expect("primary outbound should still be registered");
             assert!(Arc::ptr_eq(&canonical, &established_outbound));
 
             let by_addr = endpoint_a
-                .get_connection_by_addr(endpoint_b_addr)
+                .connection_for_addr(endpoint_b_addr)
                 .expect("address mapping should still point at the primary outbound");
             assert!(Arc::ptr_eq(&by_addr, &established_outbound));
             assert!(accepted_inbound.is_closed());
@@ -1302,8 +1274,8 @@ mod tests {
             let endpoint_a_store = CertificateStore::load_or_create(&dir.path().join("a"))?;
             let endpoint_b_store = CertificateStore::load_or_create(&dir.path().join("b"))?;
 
-            let endpoint_a = QuicEndpoint::new(0, "endpoint-a", endpoint_a_store)?;
-            let endpoint_b = QuicEndpoint::new(0, "endpoint-b", endpoint_b_store)?;
+            let endpoint_a = Endpoint::create(endpoint_a_store, "endpoint-a", 0)?;
+            let endpoint_b = Endpoint::create(endpoint_b_store, "endpoint-b", 0)?;
             let endpoint_a_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 endpoint_a.local_addr()?.port(),
@@ -1316,33 +1288,33 @@ mod tests {
             let first_accept = tokio::time::timeout(Duration::from_secs(2), endpoint_b.accept());
             let first_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                endpoint_a.connect(endpoint_b_addr, "localhost"),
+                endpoint_a.dial(endpoint_b_addr, "localhost"),
             );
             let (first_accept_res, first_connect_res) = tokio::join!(first_accept, first_connect);
             let _accepted_on_b = first_accept_res??;
             let established_outbound = first_connect_res??;
-            endpoint_a.register_outbound_connection(&established_outbound, "endpoint-b")?;
+            endpoint_a.register(&established_outbound, "endpoint-b")?;
 
             let second_accept = tokio::time::timeout(Duration::from_secs(2), endpoint_a.accept());
             let second_connect = tokio::time::timeout(
                 Duration::from_secs(2),
-                endpoint_b.connect(endpoint_a_addr, "localhost"),
+                endpoint_b.dial(endpoint_a_addr, "localhost"),
             );
             let (second_accept_res, second_connect_res) =
                 tokio::join!(second_accept, second_connect);
             let accepted_inbound = second_accept_res??;
             let _outbound_from_b = second_connect_res??;
-            endpoint_a.register_inbound_connection(&accepted_inbound, "endpoint-b")?;
+            endpoint_a.register(&accepted_inbound, "endpoint-b")?;
 
-            endpoint_a.promote_connection("endpoint-b", &accepted_inbound)?;
+            endpoint_a.promote("endpoint-b", &accepted_inbound)?;
 
             let canonical = endpoint_a
-                .get_connection("endpoint-b")
+                .connection_for_peer("endpoint-b")
                 .expect("promoted inbound should be registered as canonical");
             assert!(Arc::ptr_eq(&canonical, &accepted_inbound));
 
             let by_addr = endpoint_a
-                .get_connection_by_addr(endpoint_b_addr)
+                .connection_for_addr(endpoint_b_addr)
                 .expect("address mapping should point at the promoted inbound");
             assert!(Arc::ptr_eq(&by_addr, &accepted_inbound));
             assert!(established_outbound.is_closed());
@@ -1362,11 +1334,7 @@ mod tests {
 
         rt.block_on(async {
             let dir = TempDir::new()?;
-            let server = QuicEndpoint::new(
-                0,
-                "server",
-                CertificateStore::load_or_create(&dir.path().join("server"))?,
-            )?;
+            let server = Endpoint::create(CertificateStore::load_or_create(&dir.path().join("server"))?, "server", 0)?;
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 server.local_addr()?.port(),
@@ -1383,22 +1351,18 @@ mod tests {
                 let _ = connecting.await;
             });
             let slow_arrived =
-                tokio::time::timeout(Duration::from_secs(2), server.accept_incoming()).await??;
+                tokio::time::timeout(Duration::from_secs(2), server.next_arrival()).await??;
             assert_eq!(slow_arrived.remote_address().port(), slow_port);
 
-            let victim = QuicEndpoint::new(
-                0,
-                "victim",
-                CertificateStore::load_or_create(&dir.path().join("victim"))?,
-            )?;
+            let victim = Endpoint::create(CertificateStore::load_or_create(&dir.path().join("victim"))?, "victim", 0)?;
             let victim_port = victim.local_addr()?.port();
             let victim_task =
-                tokio::spawn(async move { victim.connect(server_addr, "localhost").await });
+                tokio::spawn(async move { victim.dial(server_addr, "localhost").await });
             let prompt =
-                tokio::time::timeout(Duration::from_secs(2), server.accept_incoming()).await?;
+                tokio::time::timeout(Duration::from_secs(2), server.next_arrival()).await?;
             let prompt = prompt.expect("later dial must yield an incoming promptly");
             assert_eq!(prompt.remote_address().port(), victim_port);
-            let established = server.complete_incoming(prompt).await?;
+            let established = server.complete_arrival(prompt).await?;
             assert_eq!(established.addr().port(), victim_port);
             let victim_conn = tokio::time::timeout(Duration::from_secs(2), victim_task).await???;
             assert_eq!(victim_conn.addr(), server_addr);

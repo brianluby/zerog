@@ -54,7 +54,7 @@ pub async fn write_control_stream(
         .map_err(|_| anyhow::anyhow!("control write timed out after {:?}", timeout))?
 }
 
-pub struct PeerConnection {
+pub struct TrackedConnection {
     conn: quinn::Connection,
     peer_id: Arc<std::sync::OnceLock<String>>,
     addr: SocketAddr,
@@ -63,7 +63,7 @@ pub struct PeerConnection {
     readers_spawned: Arc<AtomicBool>,
 }
 
-impl PeerConnection {
+impl TrackedConnection {
     pub fn new(conn: quinn::Connection) -> Self {
         let addr = conn.remote_address();
         Self {
@@ -76,7 +76,10 @@ impl PeerConnection {
         }
     }
 
-    pub fn mark_readers_spawned(&self) -> bool {
+    /// Readers start at most once per connection. The endpoint owns the
+    /// inbound channel, so it performs the spawn when this returns `true`
+    /// for the first time.
+    pub fn mark_readers_started(&self) -> bool {
         self.readers_spawned.swap(true, Ordering::SeqCst)
     }
 
@@ -84,11 +87,31 @@ impl PeerConnection {
         self.peer_id.get().cloned().unwrap_or_default()
     }
 
-    pub fn set_peer_id(&self, peer_id: String) -> bool {
-        if let Some(existing) = self.peer_id.get() {
-            return existing == &peer_id;
+    /// Write-once identification: an empty id is an error, a different id is
+    /// an error, and re-assigning the same id is a no-op success.
+    pub fn identify(&self, peer_id: &str) -> anyhow::Result<()> {
+        if peer_id.is_empty() {
+            anyhow::bail!("cannot identify connection with an empty peer_id");
         }
-        self.peer_id.set(peer_id).is_ok()
+        if let Some(existing) = self.peer_id.get() {
+            if existing == peer_id {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "connection at {} is already identified as {}",
+                self.addr,
+                existing
+            );
+        }
+        match self.peer_id.set(peer_id.to_string()) {
+            Ok(()) => Ok(()),
+            Err(_) if self.peer_id.get().is_some_and(|existing| existing == peer_id) => Ok(()),
+            Err(_) => anyhow::bail!(
+                "connection at {} is already identified as {}",
+                self.addr,
+                self.peer_id()
+            ),
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -102,7 +125,7 @@ impl PeerConnection {
     /// Returns the end-entity certificate presented by the remote during the
     /// QUIC/TLS handshake. This is the only certificate that may be trusted for
     /// peer identity, since the remote proved possession of its private key.
-    pub fn peer_certificate(&self) -> Option<Vec<u8>> {
+    pub fn presented_certificate_der(&self) -> Option<Vec<u8>> {
         let identity = self.conn.peer_identity()?;
         let certificates = identity
             .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
@@ -225,9 +248,9 @@ async fn read_control_message(stream: &mut quinn::RecvStream) -> anyhow::Result<
     Ok(data)
 }
 
-impl std::fmt::Debug for PeerConnection {
+impl std::fmt::Debug for TrackedConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PeerConnection")
+        f.debug_struct("TrackedConnection")
             .field("peer_id", &self.peer_id())
             .field("addr", &self.addr)
             .field("closed", &self.is_closed())

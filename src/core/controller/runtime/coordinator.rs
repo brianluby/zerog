@@ -13,7 +13,7 @@ use crate::core::peer_state::{ConnectionStatus, PeerRuntimeStateSnapshot};
 use crate::core::platform::types::PeerEdge;
 use crate::core::platform::{DisplayBounds, EdgeAssignments};
 use crate::events::LayoutUpdateEvent;
-use crate::quic::{CertificateStore, QuicEndpoint};
+use crate::quic::{CertificateStore, Endpoint};
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -101,12 +101,12 @@ impl RunningController {
         Self::ensure_permissions(&platform)?;
 
         let quic_endpoint = Arc::new(
-            QuicEndpoint::new(
-                port,
-                &identity.peer_id,
+            Endpoint::create(
                 CertificateStore::load_or_create(&cert_path()).map_err(|e| {
                     CoreError::Engine(format!("failed to create certificate store: {}", e))
                 })?,
+                &identity.peer_id,
+                port,
             )
             .map_err(|e| CoreError::Engine(format!("failed to create QUIC endpoint: {}", e)))?,
         );
@@ -471,7 +471,7 @@ impl RunningController {
 
     fn configure_engine(
         engine: &Arc<dyn crate::core::platform::SessionEngine>,
-        endpoint: Arc<QuicEndpoint>,
+        endpoint: Arc<Endpoint>,
         config: &ConfigSnapshot,
         identity: &LocalIdentity,
     ) -> CoreResult<()> {
@@ -493,7 +493,7 @@ impl RunningController {
     }
 
     fn build_peer_connector(
-        quic_endpoint: Arc<QuicEndpoint>,
+        quic_endpoint: Arc<Endpoint>,
         identity: &LocalIdentity,
         platform: Arc<dyn crate::core::platform::PlatformEngine>,
     ) -> CoreResult<SharedPeerConnector> {

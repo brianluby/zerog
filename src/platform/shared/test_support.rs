@@ -139,7 +139,7 @@ use super::engine::{
     CaptureExt, EngineBindings, RuntimeConfig, RuntimeEngineImpl,
     create_engine_pair as create_pair_inner,
 };
-use super::quic::{CertificateStore, QuicEndpoint};
+use super::quic::{CertificateStore, Endpoint};
 
 pub const DEFAULT_MAX_EVENTS_PER_PACKET: usize = 32;
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -719,7 +719,7 @@ fn default_runtime_config(listen_port: u16, peer_id: &str) -> RuntimeConfig {
     let cert_path = unique_test_cert_path("zerog-test-certs");
     let cert_store = CertificateStore::load_or_create(&cert_path)
         .expect("failed to create certificate store for test");
-    let endpoint = QuicEndpoint::new(listen_port, peer_id, cert_store)
+    let endpoint = Endpoint::create(cert_store, peer_id, listen_port)
         .expect("failed to create QUIC endpoint for test");
     RuntimeConfig {
         endpoint: Arc::new(endpoint),
@@ -746,7 +746,7 @@ type TestEngineResult = Result<(
     Arc<TestDisplayState>,
     Arc<TestPermissionState>,
     Arc<TestClipboardState>,
-    Arc<QuicEndpoint>,
+    Arc<Endpoint>,
 )>;
 
 type TestEngine = RuntimeEngineImpl;
@@ -855,7 +855,7 @@ pub fn assert_mode_stays(
 
 pub struct TestPeer {
     engine: TestEngine,
-    pub endpoint: Arc<QuicEndpoint>,
+    pub endpoint: Arc<Endpoint>,
     pub peer_id: String,
     pub peer_name: String,
     pub listen_port: u16,
@@ -911,7 +911,7 @@ impl TestPeer {
 
     pub fn configure_runtime(
         &self,
-        endpoint: Arc<QuicEndpoint>,
+        endpoint: Arc<Endpoint>,
         batch_window_us: u64,
         max_events_per_packet: usize,
         movement_cadence_us: u64,

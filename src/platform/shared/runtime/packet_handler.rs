@@ -13,7 +13,7 @@ use tracing::{debug, info, trace, warn};
 use crate::events::{Event, LayoutUpdateEvent, MotionCheckpoint, PROTOCOL_VERSION, Packet};
 use crate::platform::PeerEdge;
 
-use super::super::quic::PeerConnection;
+use super::super::quic::TrackedConnection;
 use super::super::topology::{
     DisplayTopology, clamp_to_display_union, edge_point_from_contact_span_bp,
 };
@@ -23,7 +23,7 @@ use super::edge_transitions::handle_owner_cursor_position;
 use super::motion::OutboundMotion;
 use super::process_network_event_internal;
 use super::smoother::MovementSmoother;
-use super::transport::is_input_event;
+use super::transport::event_is_input;
 use crate::platform::shared::clipboard_sync::{
     ClipboardAckMessage, ClipboardTextMessage, PeerIdentity,
 };
@@ -47,7 +47,7 @@ enum HandoffReply {
 
 pub(crate) fn handle_received_packet(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     packet: Packet,
     smoother: &mut MovementSmoother,
     outbound_motion: &mut OutboundMotion,
@@ -67,12 +67,12 @@ pub(crate) fn handle_received_packet(
     // conn_addr -> peer_id mapping for the common case where the datagram
     // arrives on a different QUIC connection than the one that last
     // updated the peer's address.
-    ctx.network.mark_packet_received(addr);
-    let reachable_via_addr = ctx.network.mark_peer_reachable(addr);
+    ctx.network.mark_received(addr);
+    let reachable_via_addr = ctx.network.mark_reachable(addr);
     if reachable_via_addr {
         info!(peer = %addr, "peer is reachable");
     } else if ctx.network.peer_id_for_addr(addr).is_none()
-        && let Some(peer_id) = ctx.network.peer_id_for_conn_addr(addr)
+        && let Some(peer_id) = ctx.network.peer_id_for_addr(addr)
     {
         ctx.network.mark_packet_received_for_peer(&peer_id);
         if ctx.network.mark_peer_reachable_for_peer(&peer_id) {
@@ -97,7 +97,7 @@ pub(crate) fn handle_received_packet(
 
 fn handle_received_event(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     event: Event,
     request_seq: u32,
     sender_id: u64,
@@ -105,7 +105,7 @@ fn handle_received_event(
     outbound_motion: &mut OutboundMotion,
 ) {
     let addr = conn.addr();
-    if is_input_event(&event) {
+    if event_is_input(&event) {
         ctx.network.record_inbound_input_event();
     }
 
@@ -178,7 +178,7 @@ fn handle_received_event(
             nonce,
             sent_mono_us,
         } => {
-            let _ = ctx.network.send_packet_to(
+            let _ = ctx.network.send_to(
                 addr,
                 vec![Event::Pong {
                     nonce,
@@ -199,10 +199,10 @@ fn handle_received_event(
             handle_unpair_notification(ctx, conn, peer_id, peer_name, smoother);
         }
         Event::PairingPending { peer_id } => {
-            ctx.network.emit_session_pairing_pending(&peer_id);
+            ctx.network.publish_pairing_pending(&peer_id);
         }
         Event::PairingApproved { peer_id } => {
-            ctx.network.emit_session_pairing_approved(&peer_id);
+            ctx.network.publish_pairing_approved(&peer_id);
         }
         Event::Heartbeat { .. } | Event::Pong { .. } => {}
         Event::ClipboardText {
@@ -296,7 +296,7 @@ fn handle_layout_update(ctx: &ThreadContext, addr: SocketAddr, update: LayoutUpd
     let sender_peer_id = ctx
         .network
         .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_conn_addr(addr));
+        .or_else(|| ctx.network.peer_id_for_addr(addr));
     let receiver_peer_id = ctx
         .local_identity
         .as_ref()
@@ -395,7 +395,7 @@ fn handle_owned_event(
 
 fn handle_take_control_request(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     request_seq: u32,
     sender_id: u64,
     request: HandoffRequest,
@@ -528,7 +528,7 @@ fn handle_take_control_request(
 
 fn prepare_handoff(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     request_seq: u32,
     sender_id: u64,
     request: HandoffRequest,
@@ -544,7 +544,7 @@ fn prepare_handoff(
     let sender_peer_id = ctx
         .network
         .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_conn_addr(addr));
+        .or_else(|| ctx.network.peer_id_for_addr(addr));
     // A handoff relayed by the driving peer crosses the edge this machine
     // shares with `via_peer_id`, so the entry point comes from that contact.
     let edge_peer_id = via_peer_id.map(canonical_peer_id);
@@ -637,7 +637,7 @@ fn resolve_entry_position(
 /// placed by the local-control transition, so nothing is injected here.
 fn complete_handoff(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     handoff: &IncomingHandoff,
     entry: (i32, i32),
     smoother: &mut MovementSmoother,
@@ -699,7 +699,7 @@ fn handle_release_control(ctx: &ThreadContext, smoother: &mut MovementSmoother) 
 
 fn send_take_control_ack(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     request_seq: u32,
     handoff_id: u64,
     reply: HandoffReply,
@@ -708,7 +708,7 @@ fn send_take_control_ack(
         HandoffReply::Accepted => (true, ""),
         HandoffReply::Rejected(reason) => (false, reason),
     };
-    if let Err(error) = ctx.network.send_packet_on_connection(
+    if let Err(error) = ctx.network.send_on(
         conn,
         vec![Event::TakeControlAck {
             request_seq,
@@ -738,7 +738,7 @@ fn send_take_control_ack(
 
 fn handle_take_control_ack(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     request_seq: u32,
     accepted: bool,
     smoother: &mut MovementSmoother,
@@ -747,7 +747,7 @@ fn handle_take_control_ack(
     let peer_id = ctx
         .network
         .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_conn_addr(addr));
+        .or_else(|| ctx.network.peer_id_for_addr(addr));
 
     if let Some(outcome) =
         ctx.cursor
@@ -778,7 +778,7 @@ fn handle_take_control_ack(
             );
             let _ = ctx
                 .network
-                .send_packet_to(addr, vec![Event::ReleaseControl]);
+                .send_to(addr, vec![Event::ReleaseControl]);
             return;
         }
         debug!(
@@ -841,7 +841,7 @@ fn handle_take_control_ack(
 /// while input keeps flowing to the current one until it accepts.
 fn handle_redirect_request(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     target_peer_id: &str,
     edge: PeerEdge,
     receiver_position_bp: u16,
@@ -851,7 +851,7 @@ fn handle_redirect_request(
     let sender_peer_id = ctx
         .network
         .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_conn_addr(addr));
+        .or_else(|| ctx.network.peer_id_for_addr(addr));
     let target_peer_id = canonical_peer_id(target_peer_id);
     let ignore = |reason: &'static str| {
         debug!(
@@ -893,7 +893,7 @@ fn handle_redirect_request(
         ignore("unknown_target");
         return;
     };
-    if ctx.network.is_peer_timed_out(target_addr)
+    if ctx.network.was_timed_out(target_addr)
         || ctx.network.connection_for_addr(target_addr).is_none()
     {
         ignore("target_unreachable");
@@ -904,7 +904,7 @@ fn handle_redirect_request(
     let request = HandoffRequest::new(edge, receiver_position_bp, next_motion_session_id, None)
         .expect("motion session id is non-zero")
         .with_caps_lock(ctx.injection.caps_lock_active());
-    let request_seq = match ctx.network.send_packet_to_with_seq(
+    let request_seq = match ctx.network.send_to(
         target_addr,
         vec![request.into_wire_event_via(Some(session_peer_id.clone()))],
     ) {
@@ -928,7 +928,7 @@ fn handle_redirect_request(
         // The redirected TakeControl already went out; without a release the
         // target accepts a cursor nobody drives and stays in ReceivingSession.
         if let Err(error) =
-            ctx.network.send_packet_to(target_addr, vec![Event::ReleaseControl])
+            ctx.network.send_to(target_addr, vec![Event::ReleaseControl])
         {
             warn!(error = %error, peer_id = %target_peer_id, peer = %target_addr, "failed to release target peer after aborted redirect");
         }
@@ -959,7 +959,7 @@ fn complete_redirect(ctx: &ThreadContext, outcome: RedirectAck) {
         } => {
             // Deliver everything already queued for the previous peer (key
             // releases in particular) before input switches over.
-            if let Err(error) = ctx.network.flush_pending_input_now() {
+            if let Err(error) = ctx.network.flush_batch_now() {
                 debug!(error = %error, "failed to flush input before redirect");
             }
             ctx.network
@@ -970,7 +970,7 @@ fn complete_redirect(ctx: &ThreadContext, outcome: RedirectAck) {
                 .unwrap_or(previous_peer);
             if let Err(error) = ctx
                 .network
-                .send_packet_to(release_addr, vec![Event::ReleaseControl])
+                .send_to(release_addr, vec![Event::ReleaseControl])
             {
                 warn!(error = %error, peer_id = %previous_peer_id, "failed to release previous peer after redirect");
             }
@@ -1028,7 +1028,7 @@ fn restore_local_control_after_failed_handoff(
 
 fn handle_disconnect_notification(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     peer_id: String,
     peer_name: String,
     smoother: &mut MovementSmoother,
@@ -1046,12 +1046,12 @@ fn handle_disconnect_notification(
     }
     conn.close(b"peer disconnected");
     info!(peer = %peer_name, "peer disconnected");
-    ctx.network.emit_session_disconnected(&peer_id);
+    ctx.network.publish_disconnected(&peer_id);
 }
 
 fn handle_unpair_notification(
     ctx: &ThreadContext,
-    conn: &Arc<PeerConnection>,
+    conn: &Arc<TrackedConnection>,
     peer_id: String,
     peer_name: String,
     smoother: &mut MovementSmoother,
@@ -1069,7 +1069,7 @@ fn handle_unpair_notification(
     }
     conn.close(b"peer unpaired");
     info!(peer = %peer_name, "peer unpaired");
-    ctx.network.emit_session_unpaired(&peer_id);
+    ctx.network.publish_unpaired(&peer_id);
 }
 
 #[cfg(test)]

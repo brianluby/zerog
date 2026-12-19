@@ -14,18 +14,18 @@ use tokio::sync::mpsc::Receiver;
 use tracing::{debug, info, warn};
 
 use super::super::edge_transitions::handle_local_mouse_move;
-use super::super::network::NetworkState;
-use super::super::network::QueuedControlMessage;
+use super::super::network::PeerTraffic;
+use super::super::network::QueuedControl;
 use super::{
     emit_rate_limit_rollup, input_activity_state, recover_from_peer_loss, run_timeout_check,
-    runtime_warning_limiter, Event, MovementSmoother, OutboundMotion, PendingMessage, QuicEndpoint,
+    runtime_warning_limiter, Event, MovementSmoother, OutboundMotion, PendingMessage, Endpoint,
     ThreadContext, HEARTBEAT_INTERVAL, PEER_TIMEOUT, PEER_TIMEOUT_CHECK_INTERVAL,
     WARN_RATE_LIMIT_POLICY,
 };
 use crate::core::api::PeerRefSnapshot;
 use crate::core::handshake::{HandshakePeer, HandshakeResponder};
 use crate::core::platform::{scale_wheel_for_target, translate_hid_for_target_platform, PlatformFamily};
-use crate::platform::shared::quic::PeerConnection;
+use crate::platform::shared::quic::TrackedConnection;
 use crate::platform::shared::quic::write_control_stream;
 use crate::platform::shared::transition::TransitionState;
 use crate::platform::{CapturedInputEvent, TransferMode};
@@ -46,7 +46,7 @@ static INJECTION_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn input_loop(
     event_rx: Receiver<CapturedInputEvent>,
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
     running: Arc<AtomicBool>,
     ctx: ThreadContext,
     cadence_us: u64,
@@ -72,7 +72,7 @@ pub(crate) fn input_loop(
     ));
 }
 
-fn spawn_accept_loop(endpoint: &Arc<QuicEndpoint>, running: &Arc<AtomicBool>, ctx: &ThreadContext) {
+fn spawn_accept_loop(endpoint: &Arc<Endpoint>, running: &Arc<AtomicBool>, ctx: &ThreadContext) {
     let endpoint = Arc::clone(endpoint);
     let running = Arc::clone(running);
     let network = Arc::clone(&ctx.network);
@@ -89,14 +89,14 @@ fn spawn_accept_loop(endpoint: &Arc<QuicEndpoint>, running: &Arc<AtomicBool>, ct
 }
 
 async fn run_accept_loop(
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
     running: Arc<AtomicBool>,
-    network: Arc<NetworkState>,
+    network: Arc<PeerTraffic>,
     transition: Arc<TransitionState>,
     local_identity: Option<PeerRefSnapshot>,
 ) {
     while running.load(Ordering::Relaxed) && !endpoint.is_shutting_down() {
-        match endpoint.accept_incoming().await {
+        match endpoint.next_arrival().await {
             Ok(incoming) => {
                 // Each attempt completes in its own task so a slow or
                 // abandoned handshake never delays any other inbound attempt.
@@ -106,7 +106,7 @@ async fn run_accept_loop(
                 let local_identity = local_identity.clone();
                 tokio::spawn(async move {
                     let addr = incoming.remote_address();
-                    match endpoint.complete_incoming(incoming).await {
+                    match endpoint.complete_arrival(incoming).await {
                         Ok(conn) => {
                             info!(addr = %conn.addr(), "QUIC connection accepted");
                             handle_inbound_connection(
@@ -145,11 +145,11 @@ async fn run_accept_loop(
 }
 
 async fn handle_inbound_connection(
-    endpoint: Arc<QuicEndpoint>,
-    network: Arc<NetworkState>,
+    endpoint: Arc<Endpoint>,
+    network: Arc<PeerTraffic>,
     transition: Arc<TransitionState>,
     local_identity: Option<PeerRefSnapshot>,
-    conn: Arc<PeerConnection>,
+    conn: Arc<TrackedConnection>,
 ) {
     let local_peer = local_handshake_peer(&endpoint, &transition, local_identity.as_ref());
     let responder = HandshakeResponder::new(local_peer);
@@ -174,13 +174,13 @@ async fn handle_inbound_connection(
                     addr = %conn.addr(),
                     "inbound handshake completed without a TLS certificate"
                 );
-                endpoint.abort_connection_attempt(&conn, b"missing peer certificate");
+                endpoint.abort_attempt(&conn, b"missing peer certificate");
                 return;
             };
             let addr = conn.addr();
             network.register_conn_addr(addr, &request.peer_id);
             network.mark_connected(&request.peer_id);
-            network.emit_inbound_identified(
+            network.publish_identified(
                 request.peer_id.clone(),
                 request.name.clone(),
                 addr,
@@ -206,13 +206,13 @@ async fn handle_inbound_connection(
                     "failed to complete inbound handshake"
                 );
             }
-            endpoint.abort_connection_attempt(&conn, b"inbound handshake failed");
+            endpoint.abort_attempt(&conn, b"inbound handshake failed");
         }
     }
 }
 
 fn local_handshake_peer(
-    endpoint: &QuicEndpoint,
+    endpoint: &Endpoint,
     transition: &TransitionState,
     local_identity: Option<&PeerRefSnapshot>,
 ) -> Option<HandshakePeer> {
@@ -339,15 +339,20 @@ impl InputLoopState {
 
     async fn handle_inbound_message(
         &mut self,
-        endpoint: &Arc<QuicEndpoint>,
+        endpoint: &Arc<Endpoint>,
         ctx: &ThreadContext,
-        message: crate::platform::shared::quic::InboundMessage,
+        message: crate::platform::shared::quic::InboundPacket,
     ) {
-        match message {
-            crate::platform::shared::quic::InboundMessage::Datagram(conn, data) => {
+        let crate::platform::shared::quic::InboundPacket {
+            conn,
+            bytes: data,
+            kind,
+        } = message;
+        match kind {
+            crate::platform::shared::quic::InboundKind::Datagram => {
                 if conn.peer_id().is_empty()
                     || conn.is_closed()
-                    || !endpoint.is_canonical_connection(&conn)
+                    || !endpoint.is_primary(&conn)
                 {
                     return;
                 }
@@ -368,10 +373,10 @@ impl InputLoopState {
                     }
                 }
             }
-            crate::platform::shared::quic::InboundMessage::Control(conn, data) => {
+            crate::platform::shared::quic::InboundKind::Control => {
                 if conn.peer_id().is_empty()
                     || conn.is_closed()
-                    || !endpoint.is_canonical_connection(&conn)
+                    || !endpoint.is_primary(&conn)
                 {
                     return;
                 }
@@ -399,7 +404,7 @@ impl InputLoopState {
         process_control_messages(ctx).await;
     }
 
-    async fn handle_tick(&mut self, endpoint: &Arc<QuicEndpoint>, ctx: &ThreadContext) {
+    async fn handle_tick(&mut self, endpoint: &Arc<Endpoint>, ctx: &ThreadContext) {
         process_control_messages(ctx).await;
 
         let now_us = ctx.network.mono_us();
@@ -424,7 +429,7 @@ impl InputLoopState {
 
         if self.last_timeout_check.elapsed() >= TIMEOUT_CHECK_INTERVAL {
             run_timeout_check(ctx, endpoint, &mut self.smoother);
-            endpoint.prune_closed_connections();
+            endpoint.prune_closed();
             self.last_timeout_check = Instant::now();
         }
 
@@ -443,8 +448,8 @@ impl InputLoopState {
 
 async fn run_input_loop(
     mut event_rx: Receiver<CapturedInputEvent>,
-    mut inbound_rx: Receiver<crate::platform::shared::quic::InboundMessage>,
-    endpoint: Arc<QuicEndpoint>,
+    mut inbound_rx: Receiver<crate::platform::shared::quic::InboundPacket>,
+    endpoint: Arc<Endpoint>,
     running: Arc<AtomicBool>,
     ctx: ThreadContext,
     cadence_us: u64,
@@ -652,7 +657,7 @@ fn process_local_event(
     };
     ctx.network.mark_input();
 
-    if let Err(err) = ctx.network.queue_input_event(outbound, now_us) {
+    if let Err(err) = ctx.network.queue_input(outbound, now_us) {
         let decision = runtime_warning_limiter()
             .evaluate("queue_local_input_failed", WARN_RATE_LIMIT_POLICY);
         emit_rate_limit_rollup("runtime.health", "queue_local_input_failed", decision);
@@ -670,7 +675,7 @@ fn process_local_event(
 }
 
 fn flush_due_input(ctx: &ThreadContext) {
-    if let Err(error) = ctx.network.flush_input_batch_if_due() {
+    if let Err(error) = ctx.network.flush_batch_if_due() {
         let decision = runtime_warning_limiter()
             .evaluate("flush_outbound_input_failed", WARN_RATE_LIMIT_POLICY);
         emit_rate_limit_rollup("runtime.health", "flush_outbound_input_failed", decision);
@@ -740,9 +745,9 @@ async fn process_control_messages(ctx: &ThreadContext) {
     let mut processed = 0;
     let mut bytes_sent = 0;
     while processed < MAX_CONTROL_MESSAGES_PER_TICK {
-        match ctx.network.control_rx().try_recv() {
+        match ctx.network.control_receiver().try_recv() {
             Ok(message) => {
-                let msg_len = message.data.len();
+                let msg_len = message.bytes.len();
                 processed += 1;
                 bytes_sent += msg_len;
                 send_control_message(message).await;
@@ -757,21 +762,21 @@ async fn process_control_messages(ctx: &ThreadContext) {
     }
 }
 
-async fn send_control_message(message: QueuedControlMessage) {
-    let addr = message.connection.addr();
-    let data = message.data;
+async fn send_control_message(message: QueuedControl) {
+    let addr = message.conn.addr();
+    let data = message.bytes;
     debug!(
         addr = %addr,
         data_len = data.len(),
         "sending queued control message"
     );
     if data.len() < LARGE_CONTROL_MESSAGE_BYTES {
-        if let Err(error) = message.connection.send_control(data).await {
+        if let Err(error) = message.conn.send_control(data).await {
             warn_control_send_failed(addr, &error);
         }
         return;
     }
-    let stream = match message.connection.open_control_stream(data.len()).await {
+    let stream = match message.conn.open_control_stream(data.len()).await {
         Ok(stream) => stream,
         Err(error) => {
             warn_control_send_failed(addr, &error);
@@ -802,15 +807,15 @@ fn warn_control_send_failed(addr: SocketAddr, error: &anyhow::Error) {
 
 fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now_us: u64) {
     for addr in ctx.network.peer_addrs() {
-        let reference_us = ctx.network.peer_timeout_reference_us(addr);
+        let reference_us = ctx.network.timeout_reference_us(addr);
         if reference_us > 0
             && now_us.saturating_sub(reference_us) > PEER_TIMEOUT.as_micros() as u64
-            && ctx.network.mark_peer_timed_out(addr)
+            && ctx.network.mark_timed_out(addr)
         {
             let peer_id = ctx
                 .network
                 .peer_id_for_addr(addr)
-                .or_else(|| ctx.network.peer_id_for_conn_addr(addr));
+                .or_else(|| ctx.network.peer_id_for_addr(addr));
             warn!(peer = %addr, "peer connection lost");
             recover_from_peer_loss(ctx, peer_id.as_deref(), addr, "heartbeat_timeout");
             smoother.deactivate();
@@ -821,7 +826,7 @@ fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now
                 sync.notify_peer_disconnected(peer_id.as_deref());
             }
             if let Some(peer_id) = peer_id {
-                ctx.network.emit_session_lost(&peer_id);
+                ctx.network.publish_lost(&peer_id);
             }
         }
     }
@@ -829,7 +834,7 @@ fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now
     if ctx.cursor.mode().is_remote_control() {
         let active_target = ctx.network.active_target();
         let target_live = active_target.is_some_and(|addr| {
-            let ref_us = ctx.network.peer_timeout_reference_us(addr);
+            let ref_us = ctx.network.timeout_reference_us(addr);
             ref_us > 0 && now_us.saturating_sub(ref_us) <= PEER_TIMEOUT.as_micros() as u64
         });
         if !target_live {
@@ -841,7 +846,7 @@ fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now
 }
 
 fn run_housekeeping(ctx: &ThreadContext, last_ping: &mut Instant) {
-    if let Err(err) = ctx.network.flush_input_batch_if_due() {
+    if let Err(err) = ctx.network.flush_batch_if_due() {
         debug!(error = %err, "batch flush failed");
     }
 
@@ -850,7 +855,7 @@ fn run_housekeeping(ctx: &ThreadContext, last_ping: &mut Instant) {
         let sent_mono_us = ctx.network.mono_us();
         if ctx
             .network
-            .broadcast_packet(vec![Event::Ping {
+            .broadcast(vec![Event::Ping {
                 nonce,
                 sent_mono_us,
             }])
@@ -866,7 +871,7 @@ fn run_housekeeping(ctx: &ThreadContext, last_ping: &mut Instant) {
         let state = input_activity_state(ctx.cursor.mode(), now, ctx.network.last_input_us());
         let _ = ctx
             .network
-            .broadcast_packet(vec![Event::Heartbeat { state }]);
+            .broadcast(vec![Event::Heartbeat { state }]);
     }
 }
 

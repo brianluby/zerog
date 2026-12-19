@@ -9,7 +9,7 @@
 //!
 //! # Threading Model
 //!
-//! `NetworkState` is designed for concurrent access from multiple threads:
+//! `PeerTraffic` is designed for concurrent access from multiple threads:
 //! - Atomic types are used for counters and flags
 //! - Mutex guards short-lived critical sections
 //! - The QUIC endpoint is shared via Arc
@@ -38,10 +38,10 @@ use crate::events::{Event, LayoutUpdateEvent, Packet, PeerState};
 use crate::platform::TransferMode;
 
 use super::super::metrics::MetricsTracker;
-use super::super::network::batching::BatchManager;
+use super::super::network::batching::OutboundBatch;
 use super::super::network::registry_impl::PeerRegistry;
-use super::super::quic::{PeerConnection, QuicEndpoint};
-use super::transport::is_input_event;
+use super::super::quic::{TrackedConnection, Endpoint};
+use super::transport::{SendRoute, choose_route, event_is_input, split_for_datagram};
 
 /// Interval between heartbeat messages to peers.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
@@ -50,9 +50,9 @@ pub(crate) const PEER_TIMEOUT: Duration = Duration::from_millis(2000);
 /// Interval between ping messages for latency measurement.
 pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(crate) struct QueuedControlMessage {
-    pub(crate) connection: Arc<PeerConnection>,
-    pub(crate) data: Vec<u8>,
+pub(crate) struct QueuedControl {
+    pub(crate) conn: Arc<TrackedConnection>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(crate) struct OutboundInputSession {
 #[derive(Clone)]
 pub(crate) struct RuntimeConfig {
     /// Shared QUIC endpoint for all peer communication.
-    pub(crate) endpoint: Arc<QuicEndpoint>,
+    pub(crate) endpoint: Arc<Endpoint>,
     /// Microseconds to wait before flushing a batch (0 = immediate).
     pub(crate) batch_window_us: u64,
     /// Maximum events per packet before forcing a flush.
@@ -80,9 +80,9 @@ pub(crate) struct RuntimeConfig {
 ///
 /// Manages the QUIC endpoint, peer connections, event batching, and metrics.
 /// All fields are either atomic or protected by mutexes for thread safety.
-pub(crate) struct NetworkState {
+pub(crate) struct PeerTraffic {
     /// QUIC endpoint for communication.
-    endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<Endpoint>,
     /// Unique identifier for this peer (used in packet headers).
     sender_id: u64,
     /// Sequence number counter for outgoing packets.
@@ -94,7 +94,7 @@ pub(crate) struct NetworkState {
     /// Start time for monotonic timestamp generation.
     start: Instant,
     /// Pending input batching configuration and queue.
-    batching: BatchManager,
+    batching: OutboundBatch,
     /// Timestamp of last packet send.
     last_send_us: AtomicU64,
     /// Timestamp of last input event capture.
@@ -104,9 +104,9 @@ pub(crate) struct NetworkState {
     /// Peer registry and connection state.
     peers: PeerRegistry,
     /// Channel for queuing control messages from sync code to async send.
-    control_tx: crossbeam_channel::Sender<QueuedControlMessage>,
+    control_tx: crossbeam_channel::Sender<QueuedControl>,
     /// Receiver for control messages (used by async receive loop).
-    control_rx: crossbeam_channel::Receiver<QueuedControlMessage>,
+    control_rx: crossbeam_channel::Receiver<QueuedControl>,
     /// Maps QUIC connection remote addresses to peer IDs.
     ///
     /// With QUIC, each peer pair may have two connections (one initiated by
@@ -119,7 +119,7 @@ pub(crate) struct NetworkState {
     session_event_tx: Mutex<Option<crossbeam_channel::Sender<SessionEvent>>>,
 }
 
-impl NetworkState {
+impl PeerTraffic {
     pub(crate) fn new(
         config: &RuntimeConfig,
         sender_id: u64,
@@ -144,7 +144,7 @@ impl NetworkState {
                 motion_session_seq: AtomicU64::new(0),
                 outbound_input: Mutex::new(None),
                 start: Instant::now(),
-                batching: BatchManager::new(config.batch_window_us, config.max_events_per_packet),
+                batching: OutboundBatch::new(config.batch_window_us, config.max_events_per_packet),
                 last_send_us: AtomicU64::new(0),
                 last_input_us: AtomicU64::new(0),
                 metrics: MetricsTracker::new(),
@@ -158,11 +158,11 @@ impl NetworkState {
         ))
     }
 
-    pub(crate) fn endpoint(&self) -> &Arc<QuicEndpoint> {
+    pub(crate) fn endpoint(&self) -> &Arc<Endpoint> {
         &self.endpoint
     }
 
-    pub(crate) fn shutdown_endpoint(&self) {
+    pub(crate) fn shutdown(&self) {
         if let Ok(mut guard) = self.session_event_tx.lock() {
             guard.take();
         }
@@ -176,7 +176,7 @@ impl NetworkState {
             .expect("current_layout_update lock poisoned") = update;
     }
 
-    pub(crate) fn control_rx(&self) -> &crossbeam_channel::Receiver<QueuedControlMessage> {
+    pub(crate) fn control_receiver(&self) -> &crossbeam_channel::Receiver<QueuedControl> {
         &self.control_rx
     }
 
@@ -267,10 +267,10 @@ impl NetworkState {
         // time out. Preserve the live canonical connection's address.
         let live_conn_addr = self
             .endpoint
-            .get_connection(peer_id)
+            .connection_for_peer(peer_id)
             .filter(|conn| !conn.is_closed())
             .map(|conn| conn.addr());
-        self.peers.clear_conn_addr_for_peer(peer_id);
+        self.peers.clear_conn_addrs(peer_id);
         self.peers.add_peer(peer_id, name, addr, platform);
         if let Some(conn_addr) = live_conn_addr {
             self.peers.register_conn_addr(conn_addr, peer_id);
@@ -286,9 +286,9 @@ impl NetworkState {
             }
         }
         if let Some(bounds) = display_bounds {
-            self.peers.update_peer_display_bounds(peer_id, Some(bounds));
+            self.peers.update_display_bounds(peer_id, Some(bounds));
         }
-        self.peers.initialize_peer_timeout(addr, self.mono_us());
+        self.peers.seed_timeout(addr, self.mono_us());
     }
 
     pub(crate) fn remove_peer(&self, peer_id: &str) {
@@ -311,15 +311,15 @@ impl NetworkState {
     }
 
     pub(crate) fn peer_addr(&self, peer_id: &str) -> Option<SocketAddr> {
-        self.peers.peer_addr(peer_id)
+        self.peers.primary_addr(peer_id)
     }
 
     pub(crate) fn peer_display_bounds(&self, peer_id: &str) -> Option<DisplayBounds> {
-        self.peers.peer_display_bounds(peer_id)
+        self.peers.display_bounds(peer_id)
     }
 
-    pub(crate) fn connection_for_addr(&self, addr: SocketAddr) -> Option<Arc<PeerConnection>> {
-        if let Some(conn) = self.endpoint.get_connection_by_addr(addr)
+    pub(crate) fn connection_for_addr(&self, addr: SocketAddr) -> Option<Arc<TrackedConnection>> {
+        if let Some(conn) = self.endpoint.connection_for_addr(addr)
             && !conn.is_closed()
         {
             return Some(conn);
@@ -327,7 +327,7 @@ impl NetworkState {
 
         let peer_id = self.peer_id_for_addr(addr)?;
         self.endpoint
-            .get_connection(&peer_id)
+            .connection_for_peer(&peer_id)
             .filter(|conn| !conn.is_closed())
     }
 
@@ -357,16 +357,16 @@ impl NetworkState {
             .wrapping_add(1)
     }
 
-    pub(crate) fn mark_packet_received(&self, addr: SocketAddr) {
-        self.peers.mark_packet_received(addr, self.mono_us());
+    pub(crate) fn mark_received(&self, addr: SocketAddr) {
+        self.peers.touch_received_at(addr, self.mono_us());
     }
 
     pub(crate) fn is_local_sender(&self, sender_id: u64) -> bool {
         sender_id == self.sender_id
     }
 
-    pub(crate) fn mark_peer_reachable(&self, addr: SocketAddr) -> bool {
-        self.peers.mark_peer_reachable(addr)
+    pub(crate) fn mark_reachable(&self, addr: SocketAddr) -> bool {
+        self.peers.mark_reachable_at(addr)
     }
 
     /// Register a QUIC connection remote address â†’ peer_id mapping.
@@ -376,12 +376,8 @@ impl NetworkState {
         self.peers.register_conn_addr(addr, peer_id);
     }
 
-    pub(crate) fn peer_id_for_conn_addr(&self, addr: SocketAddr) -> Option<String> {
-        self.peers.peer_id_for_addr(addr)
-    }
-
-    pub(crate) fn clear_conn_addr_for_peer(&self, peer_id: &str) {
-        self.peers.clear_conn_addr_for_peer(peer_id);
+    pub(crate) fn clear_conn_addrs(&self, peer_id: &str) {
+        self.peers.clear_conn_addrs(peer_id);
     }
 
     pub(crate) fn remove_conn_addr(&self, addr: SocketAddr) -> Option<String> {
@@ -396,31 +392,31 @@ impl NetworkState {
         }
     }
 
-    pub(crate) fn emit_session_lost(&self, peer_id: &str) {
+    pub(crate) fn publish_lost(&self, peer_id: &str) {
         self.send_session_event(SessionEvent::SessionLost {
             peer_id: peer_id.to_string(),
         });
     }
 
-    pub(crate) fn emit_session_disconnected(&self, peer_id: &str) {
+    pub(crate) fn publish_disconnected(&self, peer_id: &str) {
         self.send_session_event(SessionEvent::SessionDisconnected {
             peer_id: peer_id.to_string(),
         });
     }
 
-    pub(crate) fn emit_session_unpaired(&self, peer_id: &str) {
+    pub(crate) fn publish_unpaired(&self, peer_id: &str) {
         self.send_session_event(SessionEvent::SessionUnpaired {
             peer_id: peer_id.to_string(),
         });
     }
 
-    pub(crate) fn emit_session_pairing_pending(&self, peer_id: &str) {
+    pub(crate) fn publish_pairing_pending(&self, peer_id: &str) {
         self.send_session_event(SessionEvent::SessionPairingPending {
             peer_id: peer_id.to_string(),
         });
     }
 
-    pub(crate) fn emit_session_pairing_approved(&self, peer_id: &str) {
+    pub(crate) fn publish_pairing_approved(&self, peer_id: &str) {
         self.send_session_event(SessionEvent::SessionPairingApproved {
             peer_id: peer_id.to_string(),
         });
@@ -429,12 +425,12 @@ impl NetworkState {
     /// Emits an `InboundIdentified` session event so the controller can perform
     /// simultaneous-dial tie-breaking after an inbound connection is fully identified.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn emit_inbound_identified(
+    pub(crate) fn publish_identified(
         &self,
         peer_id: String,
         name: String,
         addr: std::net::SocketAddr,
-        conn: Arc<crate::quic::PeerConnection>,
+        conn: Arc<crate::quic::TrackedConnection>,
         display_bounds: Option<crate::core::platform::DisplayBounds>,
         display_rects: Vec<crate::core::platform::DisplayBounds>,
         platform: Option<String>,
@@ -459,30 +455,30 @@ impl NetworkState {
     /// Mark a packet received from a peer identified by peer_id.
     pub(crate) fn mark_packet_received_for_peer(&self, peer_id: &str) {
         self.peers
-            .mark_packet_received_by_peer_id(peer_id, self.mono_us());
+            .touch_received_for(peer_id, self.mono_us());
     }
 
     /// Mark a peer as transport-reachable, identified by peer_id.
     pub(crate) fn mark_peer_reachable_for_peer(&self, peer_id: &str) -> bool {
-        self.peers.mark_peer_reachable_by_peer_id(peer_id)
+        self.peers.mark_reachable_for(peer_id)
     }
 
-    pub(crate) fn mark_peer_timed_out(&self, addr: SocketAddr) -> bool {
-        self.peers.mark_peer_timed_out(addr)
+    pub(crate) fn mark_timed_out(&self, addr: SocketAddr) -> bool {
+        self.peers.mark_timed_out_at(addr)
     }
 
-    pub(crate) fn is_peer_timed_out(&self, addr: SocketAddr) -> bool {
-        self.peers.is_peer_timed_out(addr)
+    pub(crate) fn was_timed_out(&self, addr: SocketAddr) -> bool {
+        self.peers.is_timed_out_at(addr)
     }
 
-    pub(crate) fn peer_timeout_reference_us(&self, addr: SocketAddr) -> u64 {
-        self.peers.peer_timeout_reference_us(addr)
+    pub(crate) fn timeout_reference_us(&self, addr: SocketAddr) -> u64 {
+        self.peers.timeout_reference_us(addr)
     }
 
     /// Sets the peer's last_recv timestamp directly. Used by tests to simulate
     /// time passage for timeout detection.
     pub(crate) fn set_peer_last_recv(&self, addr: SocketAddr, last_recv_us: u64) {
-        self.peers.mark_packet_received(addr, last_recv_us);
+        self.peers.touch_received_at(addr, last_recv_us);
     }
 
     pub(crate) fn mark_outgoing_pending(&self, peer_id: &str) {
@@ -506,8 +502,8 @@ impl NetworkState {
         }
     }
 
-    pub(crate) fn get_peer_runtime_state(&self) -> Vec<PeerRuntimeStateSnapshot> {
-        self.peers.get_peer_runtime_state()
+    pub(crate) fn peer_listing(&self) -> Vec<PeerRuntimeStateSnapshot> {
+        self.peers.peer_listing()
     }
 
     pub(crate) fn get_throughput_metrics(&self) -> ThroughputMetrics {
@@ -531,45 +527,61 @@ impl NetworkState {
         self.metrics.record_cadence_miss();
     }
 
-    pub(crate) fn send_packet_on_connection(
+    pub(crate) fn send_on(
         &self,
-        conn: &Arc<PeerConnection>,
+        conn: &Arc<TrackedConnection>,
         events: Vec<Event>,
     ) -> Result<()> {
         log_outbound_events(Some(conn.addr()), &events);
 
         let outbound_input_count =
-            events.iter().filter(|event| is_input_event(event)).count() as u64;
+            events.iter().filter(|event| event_is_input(event)).count() as u64;
         if outbound_input_count > 0 {
             self.record_outbound_input_events(outbound_input_count);
         }
 
         let packet = self.build_packet(events);
         let encoded = self.serialize_packet(&packet)?;
-        let (send_datagram, send_stream) = super::transport::send_plan(
-            &packet.events,
-            encoded.len(),
-            super::super::quic::max_datagram_size(),
-        );
-
-        if send_stream {
-            if send_datagram {
-                let _ = conn.send_datagram(encoded.clone());
-            }
-            self.queue_control(conn, encoded)?;
-        } else if encoded.len() > super::super::quic::max_datagram_size() {
-            self.send_split_datagrams(conn, encoded)?;
-        } else {
-            conn.send_datagram(encoded)?;
-        }
+        let route = choose_route(&packet.events);
+        self.deliver(conn, route, encoded)?;
 
         self.last_send_us.store(packet.t_mono_us, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(crate) fn send_packet_on_connection_blocking(
+    /// Routes one encoded packet by the strongest event it contains.
+    /// Non-idempotent reliable events go stream-only (never datagram: a
+    /// duplicate would double-type); idempotent control tries the datagram
+    /// latency shortcut first and always queues the stream; everything else
+    /// is datagram-only, fragmented when oversized.
+    fn deliver(
         &self,
-        conn: &Arc<PeerConnection>,
+        conn: &Arc<TrackedConnection>,
+        route: SendRoute,
+        encoded: Vec<u8>,
+    ) -> Result<()> {
+        match route {
+            SendRoute::StreamOnly => self.queue_control(conn, encoded),
+            SendRoute::DatagramFirstThenStream => {
+                if encoded.len() <= super::super::quic::max_datagram_size() {
+                    // Best-effort shortcut; the stream below is the guarantee.
+                    let _ = conn.send_datagram(encoded.clone());
+                }
+                self.queue_control(conn, encoded)
+            }
+            SendRoute::DatagramOnly => {
+                if encoded.len() > super::super::quic::max_datagram_size() {
+                    self.send_split_datagrams(conn, encoded)
+                } else {
+                    conn.send_datagram(encoded)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send_on_blocking(
+        &self,
+        conn: &Arc<TrackedConnection>,
         events: Vec<Event>,
     ) -> Result<()> {
         log_outbound_events(Some(conn.addr()), &events);
@@ -585,60 +597,32 @@ impl NetworkState {
         Ok(())
     }
 
-    pub(crate) fn send_packet_to(&self, addr: SocketAddr, events: Vec<Event>) -> Result<()> {
-        self.send_packet_to_with_seq(addr, events).map(|_| ())
-    }
-
-    pub(crate) fn send_packet_to_with_seq(
-        &self,
-        addr: SocketAddr,
-        events: Vec<Event>,
-    ) -> Result<u32> {
+    pub(crate) fn send_to(&self, addr: SocketAddr, events: Vec<Event>) -> Result<u32> {
         log_outbound_events(Some(addr), &events);
 
         let outbound_input_count =
-            events.iter().filter(|event| is_input_event(event)).count() as u64;
+            events.iter().filter(|event| event_is_input(event)).count() as u64;
         if outbound_input_count > 0 {
             self.record_outbound_input_events(outbound_input_count);
         }
 
         let packet = self.build_packet(events);
         let encoded = self.serialize_packet(&packet)?;
-
-        // Worst-event-wins plan (transport::send_plan): non-idempotent
-        // reliable events (keys/buttons) go stream-only so they are never
-        // processed twice; idempotent reliable control is dual-path
-        // (datagram first for latency, stream as guaranteed backup);
-        // unreliable-only packets are datagram-only, fragmented if oversized.
-        let (send_datagram, send_stream) = super::transport::send_plan(
-            &packet.events,
-            encoded.len(),
-            super::super::quic::max_datagram_size(),
-        );
+        let route = choose_route(&packet.events);
         let connection = self
             .connection_for_addr(addr)
             .ok_or_else(|| anyhow::anyhow!("no QUIC connection to {}", addr))?;
-
-        if send_stream {
-            if send_datagram {
-                let _ = connection.send_datagram(encoded.clone());
-            }
-            self.queue_control(&connection, encoded)?;
-        } else if encoded.len() > super::super::quic::max_datagram_size() {
-            self.send_split_datagrams(&connection, encoded)?;
-        } else {
-            connection.send_datagram(encoded)?;
-        }
+        self.deliver(&connection, route, encoded)?;
 
         self.last_send_us.store(packet.t_mono_us, Ordering::Relaxed);
         Ok(packet.seq)
     }
 
-    fn queue_control(&self, conn: &Arc<PeerConnection>, data: Vec<u8>) -> Result<()> {
+    fn queue_control(&self, conn: &Arc<TrackedConnection>, data: Vec<u8>) -> Result<()> {
         self.control_tx
-            .send(QueuedControlMessage {
-                connection: Arc::clone(conn),
-                data,
+            .send(QueuedControl {
+                conn: Arc::clone(conn),
+                bytes: data,
             })
             .context("control channel disconnected")
     }
@@ -658,9 +642,9 @@ impl NetworkState {
         bincode::serialize(packet).context("failed to serialize packet")
     }
 
-    fn send_split_datagrams(&self, conn: &Arc<PeerConnection>, data: Vec<u8>) -> Result<()> {
+    fn send_split_datagrams(&self, conn: &Arc<TrackedConnection>, data: Vec<u8>) -> Result<()> {
         let fragment_id = self.seq.fetch_add(1, Ordering::Relaxed) as u16;
-        let datagrams = split_into_datagrams(
+        let datagrams = split_for_datagram(
             &data,
             fragment_id,
             super::super::quic::max_datagram_size(),
@@ -672,7 +656,7 @@ impl NetworkState {
         Ok(())
     }
 
-    pub(crate) fn broadcast_packet(&self, events: Vec<Event>) -> Result<()> {
+    pub(crate) fn broadcast(&self, events: Vec<Event>) -> Result<()> {
         let peer_addrs = self.peers.peer_addrs();
         let mut delivered = 0usize;
         let mut failures = Vec::new();
@@ -687,8 +671,8 @@ impl NetworkState {
             {
                 continue;
             }
-            match self.send_packet_to(addr, events.clone()) {
-                Ok(()) => {
+            match self.send_to(addr, events.clone()) {
+                Ok(_) => {
                     delivered += 1;
                 }
                 Err(error) => {
@@ -723,8 +707,8 @@ impl NetworkState {
     /// - The maximum events per packet is reached
     ///
     /// When a trigger fires, events are immediately flushed to the active target.
-    pub(crate) fn queue_input_event(&self, event: Event, capture_us: u64) -> Result<()> {
-        let to_send = self.batching.queue_event(event, capture_us);
+    pub(crate) fn queue_input(&self, event: Event, capture_us: u64) -> Result<()> {
+        let to_send = self.batching.queue(event, capture_us);
         if let Some((events, coalesced)) = to_send {
             if coalesced > 0 {
                 self.metrics.record_moves_coalesced(coalesced);
@@ -739,7 +723,7 @@ impl NetworkState {
     ///
     /// Called periodically to ensure events don't wait indefinitely
     /// when input rate is low.
-    pub(crate) fn flush_input_batch_if_due(&self) -> Result<()> {
+    pub(crate) fn flush_batch_if_due(&self) -> Result<()> {
         let to_send = self.batching.flush_if_due(self.mono_us());
         if let Some((events, coalesced)) = to_send {
             if coalesced > 0 {
@@ -751,7 +735,7 @@ impl NetworkState {
         Ok(())
     }
 
-    pub(crate) fn flush_pending_input_now(&self) -> Result<()> {
+    pub(crate) fn flush_batch_now(&self) -> Result<()> {
         let to_send = self.batching.flush_now();
         if let Some((events, coalesced)) = to_send {
             if coalesced > 0 {
@@ -775,7 +759,7 @@ impl NetworkState {
         let mut start = 0usize;
         while start < events.len() {
             let end = (start + self.batching.max_events_per_packet()).min(events.len());
-            self.send_packet_to(target, events[start..end].to_vec())?;
+            self.send_to(target, events[start..end].to_vec())?;
             start = end;
         }
 
@@ -783,9 +767,9 @@ impl NetworkState {
     }
 }
 
-impl NetworkStateTrait for NetworkState {
+impl NetworkStateTrait for PeerTraffic {
     fn broadcast_packet(&self, events: Vec<Event>) -> anyhow::Result<()> {
-        self.broadcast_packet(events)
+        self.broadcast(events)
     }
 
     fn active_target(&self) -> Option<SocketAddr> {
@@ -793,7 +777,7 @@ impl NetworkStateTrait for NetworkState {
     }
 
     fn has_any_peer(&self) -> bool {
-        !self.peers.get_peer_runtime_state().is_empty()
+        !self.peers.peer_listing().is_empty()
     }
 
     fn connected_peer_count(&self) -> usize {
@@ -950,65 +934,15 @@ fn log_outbound_events(addr: Option<SocketAddr>, events: &[Event]) {
     }
 }
 
-/// Splits an oversized packet into datagrams that each fit inside the QUIC MTU.
-///
-/// Every fragment carries a [`FragmentHeader`] prefix, so the header must be
-/// counted against the datagram budget. Sizing payload chunks at the full MTU
-/// would produce datagrams that [`PeerConnection::send_datagram`] rejects
-/// outright, making the whole packet unsendable.
-fn split_into_datagrams(
-    data: &[u8],
-    fragment_id: u16,
-    max_datagram_size: usize,
-) -> Result<Vec<Vec<u8>>> {
-    let header_size = bincode::serialized_size(&FragmentHeader {
-        fragment_id: 0,
-        fragment_index: 0,
-        total_fragments: 0,
-    })
-    .context("failed to size fragment header")? as usize;
-
-    let payload_capacity = max_datagram_size
-        .checked_sub(header_size)
-        .filter(|capacity| *capacity > 0)
-        .context("datagram MTU is smaller than a fragment header")?;
-
-    let total_fragments = u16::try_from(data.len().div_ceil(payload_capacity))
-        .context("packet needs more fragments than the protocol can address")?;
-
-    let mut datagrams = Vec::with_capacity(usize::from(total_fragments));
-    for (index, chunk) in data.chunks(payload_capacity).enumerate() {
-        let header = FragmentHeader {
-            fragment_id,
-            fragment_index: index as u16,
-            total_fragments,
-        };
-        let mut datagram =
-            bincode::serialize(&header).context("failed to serialize fragment header")?;
-        datagram.extend_from_slice(chunk);
-        datagrams.push(datagram);
-    }
-
-    Ok(datagrams)
-}
-
-/// Header for fragmented datagrams when packets exceed MTU.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct FragmentHeader {
-    pub(crate) fragment_id: u16,
-    pub(crate) fragment_index: u16,
-    pub(crate) total_fragments: u16,
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        HEARTBEAT_INTERVAL, NetworkState, OutboundInputSession, RuntimeConfig,
-        input_activity_state, is_input_event,
+        HEARTBEAT_INTERVAL, PeerTraffic, OutboundInputSession, RuntimeConfig,
+        input_activity_state, event_is_input,
     };
     use crate::core::platform::DisplayBounds;
     use crate::events::{Event, PeerState};
-    use crate::platform::shared::quic::{CertificateStore, QuicEndpoint};
+    use crate::platform::shared::quic::{CertificateStore, Endpoint};
     use crate::platform::shared::test_support::{unique_test_cert_path, with_tokio_runtime};
     use crate::platform::{PeerEdge, TransferMode};
     use std::sync::Arc;
@@ -1016,16 +950,16 @@ mod tests {
 
     #[test]
     fn is_input_event_includes_keyboard_variants() {
-        assert!(is_input_event(&Event::MouseMove {
+        assert!(event_is_input(&Event::MouseMove {
             dx: 0,
             dy: 0,
             total_dx: 0,
             total_dy: 0,
             motion_session_id: 1,
         }));
-        assert!(is_input_event(&Event::KeyPress { keycode: 0x04 }));
-        assert!(is_input_event(&Event::KeyRelease { keycode: 0x04 }));
-        assert!(!is_input_event(&Event::Heartbeat {
+        assert!(event_is_input(&Event::KeyPress { keycode: 0x04 }));
+        assert!(event_is_input(&Event::KeyRelease { keycode: 0x04 }));
+        assert!(!event_is_input(&Event::Heartbeat {
             state: PeerState::LocalControl,
         }));
     }
@@ -1059,7 +993,7 @@ mod tests {
         with_tokio_runtime(|| {
             let cert_path = unique_test_cert_path("zerog-outbound-input-test-certs");
             let cert_store = CertificateStore::load_or_create(&cert_path).unwrap();
-            let endpoint = Arc::new(QuicEndpoint::new(0, "local-peer", cert_store).unwrap());
+            let endpoint = Arc::new(Endpoint::create(cert_store, "local-peer", 0).unwrap());
             let config = RuntimeConfig {
                 endpoint: Arc::clone(&endpoint),
                 batch_window_us: 0,
@@ -1068,7 +1002,7 @@ mod tests {
                 clipboard_poll_interval_ms: 50,
                 clipboard_ack_timeout_ms: 200,
             };
-            let (network, _) = NetworkState::new(&config, 1).unwrap();
+            let (network, _) = PeerTraffic::new(&config, 1).unwrap();
             let first_addr = "127.0.0.1:54321".parse().unwrap();
             let updated_addr = "127.0.0.1:54322".parse().unwrap();
 
@@ -1094,38 +1028,38 @@ mod tests {
             network.remove_peer("peer");
             assert_eq!(network.outbound_input_session(), None);
             let error = network
-                .queue_input_event(Event::KeyPress { keycode: 0x04 }, 1)
+                .queue_input(Event::KeyPress { keycode: 0x04 }, 1)
                 .expect_err("input without a session must fail");
             assert!(error.to_string().contains("without an outbound input session"));
-            network.shutdown_endpoint();
+            network.shutdown();
         });
     }
 
     #[test]
     fn needs_reliable_transport_includes_key_and_button_events() {
-        use super::super::transport::needs_reliable_transport;
+        use super::super::transport::event_needs_reliable;
 
-        assert!(needs_reliable_transport(&Event::KeyPress { keycode: 0x04 }));
-        assert!(needs_reliable_transport(&Event::KeyRelease {
+        assert!(event_needs_reliable(&Event::KeyPress { keycode: 0x04 }));
+        assert!(event_needs_reliable(&Event::KeyRelease {
             keycode: 0x04
         }));
-        assert!(needs_reliable_transport(&Event::MouseButton {
+        assert!(event_needs_reliable(&Event::MouseButton {
             button: 0,
             pressed: true
         }));
-        assert!(needs_reliable_transport(&Event::MouseButton {
+        assert!(event_needs_reliable(&Event::MouseButton {
             button: 0,
             pressed: false
         }));
 
-        assert!(!needs_reliable_transport(&Event::MouseMove {
+        assert!(!event_needs_reliable(&Event::MouseMove {
             dx: 0,
             dy: 0,
             total_dx: 0,
             total_dy: 0,
             motion_session_id: 1,
         }));
-        assert!(!needs_reliable_transport(&Event::MouseWheel {
+        assert!(!event_needs_reliable(&Event::MouseWheel {
             delta_y: 1,
             delta_x: 0,
         }));
@@ -1133,7 +1067,7 @@ mod tests {
 
     #[test]
     fn key_and_button_events_are_not_idempotent() {
-        use super::super::transport::{is_idempotent_control_event, needs_reliable_transport};
+        use super::super::transport::{event_is_idempotent, event_needs_reliable};
 
         // Key/button events need reliable transport but are NOT idempotent
         // (receiving twice would cause double-typing or double-click)
@@ -1148,18 +1082,18 @@ mod tests {
             pressed: false,
         };
 
-        assert!(needs_reliable_transport(&key_press));
-        assert!(needs_reliable_transport(&key_release));
-        assert!(needs_reliable_transport(&mouse_down));
-        assert!(needs_reliable_transport(&mouse_up));
+        assert!(event_needs_reliable(&key_press));
+        assert!(event_needs_reliable(&key_release));
+        assert!(event_needs_reliable(&mouse_down));
+        assert!(event_needs_reliable(&mouse_up));
 
-        assert!(!is_idempotent_control_event(&key_press));
-        assert!(!is_idempotent_control_event(&key_release));
-        assert!(!is_idempotent_control_event(&mouse_down));
-        assert!(!is_idempotent_control_event(&mouse_up));
+        assert!(!event_is_idempotent(&key_press));
+        assert!(!event_is_idempotent(&key_release));
+        assert!(!event_is_idempotent(&mouse_down));
+        assert!(!event_is_idempotent(&mouse_up));
 
         // ReleaseControl is idempotent (safe to receive multiple times)
-        assert!(is_idempotent_control_event(&Event::ReleaseControl));
+        assert!(event_is_idempotent(&Event::ReleaseControl));
     }
 
     #[test]
@@ -1167,7 +1101,7 @@ mod tests {
         with_tokio_runtime(|| {
             let cert_path = unique_test_cert_path("zerog-network-test-certs");
             let cert_store = CertificateStore::load_or_create(&cert_path).unwrap();
-            let endpoint = Arc::new(QuicEndpoint::new(0, "local-peer", cert_store).unwrap());
+            let endpoint = Arc::new(Endpoint::create(cert_store, "local-peer", 0).unwrap());
             let config = RuntimeConfig {
                 endpoint: Arc::clone(&endpoint),
                 batch_window_us: 0,
@@ -1176,7 +1110,7 @@ mod tests {
                 clipboard_poll_interval_ms: 50,
                 clipboard_ack_timeout_ms: 200,
             };
-            let (network, _) = NetworkState::new(&config, 1).unwrap();
+            let (network, _) = PeerTraffic::new(&config, 1).unwrap();
             let bounds = DisplayBounds {
                 x: -1920,
                 y: 0,
@@ -1192,24 +1126,24 @@ mod tests {
                 None,
             );
 
-            let runtime = network.get_peer_runtime_state();
+            let runtime = network.peer_listing();
             assert_eq!(runtime.len(), 1);
             assert_eq!(runtime[0].virtual_bounds, Some(bounds));
-            network.shutdown_endpoint();
+            network.shutdown();
         });
     }
 
     #[test]
     fn split_datagrams_respect_the_mtu_and_reassemble() {
         use super::super::fragment::reassemble_fragment;
-        use super::split_into_datagrams;
+        use super::super::transport::split_for_datagram;
         use crate::platform::shared::quic::max_datagram_size;
         use std::collections::HashMap;
 
         let mtu = max_datagram_size();
         let data: Vec<u8> = (0..(mtu * 3 + 17)).map(|i| i as u8).collect();
         let datagrams =
-            split_into_datagrams(&data, 9, mtu).expect("splitting a large packet should succeed");
+            split_for_datagram(&data, 9, mtu).expect("splitting a large packet should succeed");
 
         assert!(datagrams.len() > 1, "payload should require fragmentation");
         for datagram in &datagrams {
@@ -1237,7 +1171,7 @@ mod tests {
         with_tokio_runtime(|| {
             let cert_path = unique_test_cert_path("zerog-take-control-test-certs");
             let cert_store = CertificateStore::load_or_create(&cert_path).unwrap();
-            let endpoint = Arc::new(QuicEndpoint::new(0, "local-peer", cert_store).unwrap());
+            let endpoint = Arc::new(Endpoint::create(cert_store, "local-peer", 0).unwrap());
             let config = RuntimeConfig {
                 endpoint: Arc::clone(&endpoint),
                 batch_window_us: 0,
@@ -1246,11 +1180,11 @@ mod tests {
                 clipboard_poll_interval_ms: 50,
                 clipboard_ack_timeout_ms: 200,
             };
-            let (network, _) = NetworkState::new(&config, 1).unwrap();
+            let (network, _) = PeerTraffic::new(&config, 1).unwrap();
             let addr = "127.0.0.1:54321".parse().unwrap();
             network.add_peer("peer-b", "Peer B", addr, None, None);
 
-            let result = network.send_packet_to_with_seq(
+            let result = network.send_to(
                 addr,
                 vec![Event::TakeControl {
                     edge: PeerEdge::Right,
@@ -1265,7 +1199,7 @@ mod tests {
             );
 
             assert!(result.is_err());
-            network.shutdown_endpoint();
+            network.shutdown();
         });
     }
 
@@ -1277,19 +1211,19 @@ mod tests {
             .enable_all()
             .build()?;
         rt.block_on(async {
-            let server_endpoint = Arc::new(QuicEndpoint::new(
-                0,
-                "local-peer",
+            let server_endpoint = Arc::new(Endpoint::create(
                 CertificateStore::load_or_create(&unique_test_cert_path(
                     "zerog-conn-addr-server",
                 ))?,
-            )?);
-            let client_endpoint = Arc::new(QuicEndpoint::new(
+                "local-peer",
                 0,
-                "remote-peer",
+            )?);
+            let client_endpoint = Arc::new(Endpoint::create(
                 CertificateStore::load_or_create(&unique_test_cert_path(
                     "zerog-conn-addr-client",
                 ))?,
+                "remote-peer",
+                0,
             )?);
             let server_addr = std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
@@ -1300,7 +1234,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), server_endpoint.accept()),
                 tokio::time::timeout(
                     Duration::from_secs(2),
-                    client_endpoint.connect(server_addr, "localhost"),
+                    client_endpoint.dial(server_addr, "localhost"),
                 ),
             );
             let accepted = accepted_res??;
@@ -1315,20 +1249,20 @@ mod tests {
                 clipboard_poll_interval_ms: 50,
                 clipboard_ack_timeout_ms: 200,
             };
-            let (network, _session_rx) = NetworkState::new(&config, 1)?;
+            let (network, _session_rx) = PeerTraffic::new(&config, 1)?;
 
             // Mirror the inbound controller flow: promote the connection
             // (registering its remote address), then add the peer under
             // its advertised listen address, which differs from the
             // connection address here.
-            server_endpoint.promote_connection("remote-peer", &accepted)?;
+            server_endpoint.promote("remote-peer", &accepted)?;
             network.register_conn_addr(conn_addr, "remote-peer");
             let advertised_addr =
                 std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 54321));
             network.add_peer("remote-peer", "Remote", advertised_addr, None, None);
 
             assert_eq!(
-                network.peer_id_for_conn_addr(conn_addr).as_deref(),
+                network.peer_id_for_addr(conn_addr).as_deref(),
                 Some("remote-peer"),
                 "connection address mapping must survive add_peer"
             );
@@ -1340,11 +1274,11 @@ mod tests {
             // A packet arriving on the connection address must update the
             // timeout reference used for the advertised address.
             network.set_peer_last_recv(conn_addr, 424_242);
-            assert_eq!(network.peer_timeout_reference_us(advertised_addr), 424_242);
+            assert_eq!(network.timeout_reference_us(advertised_addr), 424_242);
 
             // Both addresses resolve to the same peer, so a broadcast must
             // still be delivered only once.
-            network.broadcast_packet(vec![Event::Heartbeat {
+            network.broadcast(vec![Event::Heartbeat {
                 state: PeerState::LocalControl,
             }])?;
             let _first = tokio::time::timeout(
@@ -1362,7 +1296,7 @@ mod tests {
                 "broadcast delivered a duplicate datagram to the same peer"
             );
 
-            network.shutdown_endpoint();
+            network.shutdown();
             client_conn.close(b"test done");
             Ok::<(), anyhow::Error>(())
         })
@@ -1373,7 +1307,7 @@ mod tests {
         with_tokio_runtime(|| {
             let cert_path = unique_test_cert_path("zerog-session-events-test-certs");
             let cert_store = CertificateStore::load_or_create(&cert_path).unwrap();
-            let endpoint = Arc::new(QuicEndpoint::new(0, "local-peer", cert_store).unwrap());
+            let endpoint = Arc::new(Endpoint::create(cert_store, "local-peer", 0).unwrap());
             let config = RuntimeConfig {
                 endpoint: Arc::clone(&endpoint),
                 batch_window_us: 0,
@@ -1382,11 +1316,11 @@ mod tests {
                 clipboard_poll_interval_ms: 50,
                 clipboard_ack_timeout_ms: 200,
             };
-            let (network, session_rx) = NetworkState::new(&config, 1).unwrap();
+            let (network, session_rx) = PeerTraffic::new(&config, 1).unwrap();
 
             // More events than the previous bounded capacity of 64.
             for index in 0..100 {
-                network.emit_session_lost(&format!("peer-{index}"));
+                network.publish_lost(&format!("peer-{index}"));
             }
 
             let mut received = 0usize;
@@ -1395,7 +1329,7 @@ mod tests {
             }
             assert_eq!(received, 100, "session lifecycle events must not be dropped");
 
-            network.shutdown_endpoint();
+            network.shutdown();
         });
     }
 }

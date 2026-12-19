@@ -1,7 +1,7 @@
 //! Thread and process scheduling priority elevation for real-time mouse latency.
 
 /// Sets the current thread to real-time / user-interactive scheduling priority.
-pub(crate) fn set_realtime_thread_priority() {
+pub(crate) fn raise_thread_priority() {
     #[cfg(target_os = "macos")]
     unsafe {
         unsafe extern "C" {

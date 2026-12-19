@@ -20,13 +20,13 @@ impl PendingInputBatch {
     }
 }
 
-pub(crate) struct BatchManager {
+pub(crate) struct OutboundBatch {
     batch_window_us: u64,
     max_events_per_packet: usize,
     pending_input: Mutex<PendingInputBatch>,
 }
 
-impl BatchManager {
+impl OutboundBatch {
     pub(crate) fn new(batch_window_us: u64, max_events_per_packet: usize) -> Self {
         Self {
             batch_window_us,
@@ -35,7 +35,7 @@ impl BatchManager {
         }
     }
 
-    pub(crate) fn queue_event(&self, event: Event, capture_us: u64) -> Option<(Vec<Event>, u64)> {
+    pub(crate) fn queue(&self, event: Event, capture_us: u64) -> Option<(Vec<Event>, u64)> {
         let is_movement = matches!(&event, Event::MouseMove { .. });
         let mut batch = self
             .pending_input
@@ -166,7 +166,7 @@ fn take_pending_events(batch: &mut PendingInputBatch) -> Option<(Vec<Event>, u64
 
 #[cfg(test)]
 mod tests {
-    use super::BatchManager;
+    use super::OutboundBatch;
     use crate::events::Event;
 
     fn mouse_move() -> Event {
@@ -199,9 +199,9 @@ mod tests {
 
     #[test]
     fn queue_event_holds_batch_until_window_expires() {
-        let manager = BatchManager::new(1_000, 4);
+        let manager = OutboundBatch::new(1_000, 4);
 
-        assert!(manager.queue_event(mouse_move(), 100).is_none());
+        assert!(manager.queue(mouse_move(), 100).is_none());
         assert!(manager.flush_if_due(500).is_none());
         let (events, _coalesced) = manager.flush_if_due(1_100).expect("batch should flush");
         assert_eq!(events.len(), 1);
@@ -209,13 +209,13 @@ mod tests {
 
     #[test]
     fn queue_event_flushes_when_max_events_reached() {
-        let manager = BatchManager::new(10_000, 2);
+        let manager = OutboundBatch::new(10_000, 2);
 
         // Two mouse moves coalesce to one pending_move, so we need non-move events
         // to actually fill the batch to 2. But with coalescing, two mouse moves
         // only produce 1 event. Use a button event to reach max.
-        assert!(manager.queue_event(mouse_move(), 100).is_none());
-        let result = manager.queue_event(mouse_button(1, true), 200);
+        assert!(manager.queue(mouse_move(), 100).is_none());
+        let result = manager.queue(mouse_button(1, true), 200);
         let (flushed, _coalesced) = result.expect("max batch size should flush");
 
         assert_eq!(flushed.len(), 2);
@@ -224,10 +224,10 @@ mod tests {
 
     #[test]
     fn flush_now_returns_pending_events_and_clears_batch() {
-        let manager = BatchManager::new(10_000, 4);
+        let manager = OutboundBatch::new(10_000, 4);
 
-        assert!(manager.queue_event(mouse_move_by(1, 1), 100).is_none());
-        assert!(manager.queue_event(mouse_move_by(2, 2), 200).is_none());
+        assert!(manager.queue(mouse_move_by(1, 1), 100).is_none());
+        assert!(manager.queue(mouse_move_by(2, 2), 200).is_none());
 
         let (flushed, _coalesced) = manager.flush_now().expect("flush_now should return events");
         assert_eq!(flushed.len(), 1);
@@ -236,12 +236,12 @@ mod tests {
 
     #[test]
     fn coalesces_consecutive_mouse_moves() {
-        let manager = BatchManager::new(10_000, 100);
+        let manager = OutboundBatch::new(10_000, 100);
 
         for i in 0..5 {
             assert!(
                 manager
-                    .queue_event(mouse_move_by(i, i), 100 + i as u64)
+                    .queue(mouse_move_by(i, i), 100 + i as u64)
                     .is_none()
             );
         }
@@ -266,13 +266,13 @@ mod tests {
 
     #[test]
     fn preserves_non_move_ordering_with_coalescing() {
-        let manager = BatchManager::new(10_000, 100);
+        let manager = OutboundBatch::new(10_000, 100);
 
         // Queue: Move1, Move2 -> non-movement Button flushes immediately with (Move1+Move2, Button)
-        assert!(manager.queue_event(mouse_move_by(1, 1), 100).is_none());
-        assert!(manager.queue_event(mouse_move_by(2, 2), 200).is_none());
+        assert!(manager.queue(mouse_move_by(1, 1), 100).is_none());
+        assert!(manager.queue(mouse_move_by(2, 2), 200).is_none());
         let (batch1, coalesced1) = manager
-            .queue_event(mouse_button(1, true), 300)
+            .queue(mouse_button(1, true), 300)
             .expect("button should flush pending moves + button");
         assert_eq!(batch1.len(), 2);
         assert_eq!(coalesced1, 1);
@@ -289,10 +289,10 @@ mod tests {
         ));
 
         // Queue: Move3, Move4 -> non-movement KeyPress flushes immediately with (Move3+Move4, KeyPress)
-        assert!(manager.queue_event(mouse_move_by(3, 3), 400).is_none());
-        assert!(manager.queue_event(mouse_move_by(4, 4), 500).is_none());
+        assert!(manager.queue(mouse_move_by(3, 3), 400).is_none());
+        assert!(manager.queue(mouse_move_by(4, 4), 500).is_none());
         let (batch2, coalesced2) = manager
-            .queue_event(key_press(0x04), 600)
+            .queue(key_press(0x04), 600)
             .expect("key press should flush pending moves + key");
         assert_eq!(batch2.len(), 2);
         assert_eq!(coalesced2, 1);
@@ -307,9 +307,9 @@ mod tests {
 
     #[test]
     fn immediate_mode_still_flushes_single_move() {
-        let manager = BatchManager::new(0, 100);
+        let manager = OutboundBatch::new(0, 100);
 
-        let result = manager.queue_event(mouse_move_by(10, 20), 100);
+        let result = manager.queue(mouse_move_by(10, 20), 100);
         let (events, coalesced) = result.expect("immediate mode should flush");
         assert_eq!(events.len(), 1);
         assert_eq!(coalesced, 0);
@@ -317,20 +317,20 @@ mod tests {
 
     #[test]
     fn immediate_mode_flushes_each_event_separately() {
-        let manager = BatchManager::new(0, 100);
+        let manager = OutboundBatch::new(0, 100);
 
-        let result1 = manager.queue_event(mouse_move_by(10, 20), 100);
+        let result1 = manager.queue(mouse_move_by(10, 20), 100);
         assert!(result1.is_some(), "move should flush immediately");
 
-        let result2 = manager.queue_event(mouse_button(1, true), 200);
+        let result2 = manager.queue(mouse_button(1, true), 200);
         assert!(result2.is_some(), "button should flush immediately");
     }
 
     #[test]
     fn flush_now_drains_pending_move() {
-        let manager = BatchManager::new(10_000, 100);
+        let manager = OutboundBatch::new(10_000, 100);
 
-        assert!(manager.queue_event(mouse_move_by(5, 5), 100).is_none());
+        assert!(manager.queue(mouse_move_by(5, 5), 100).is_none());
 
         let (events, _coalesced) = manager.flush_now().expect("should drain pending move");
         assert_eq!(events.len(), 1);
@@ -343,13 +343,13 @@ mod tests {
 
     #[test]
     fn coalesced_count_returned_in_flush() {
-        let manager = BatchManager::new(10_000, 100);
+        let manager = OutboundBatch::new(10_000, 100);
 
         // Queue 10 MouseMove events
         for i in 0..10 {
             assert!(
                 manager
-                    .queue_event(mouse_move_by(i, i * 2), 100 + i as u64)
+                    .queue(mouse_move_by(i, i * 2), 100 + i as u64)
                     .is_none()
             );
         }
@@ -367,16 +367,16 @@ mod tests {
 
     #[test]
     fn discrete_events_flush_immediately_with_large_batch_window() {
-        let manager = BatchManager::new(50_000, 100);
+        let manager = OutboundBatch::new(50_000, 100);
 
         let key_press = Event::KeyPress { keycode: 0x04 };
-        let result = manager.queue_event(key_press, 100);
+        let result = manager.queue(key_press, 100);
         let (events, _) = result.expect("key press should flush immediately");
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], Event::KeyPress { keycode: 0x04 }));
 
         let key_release = Event::KeyRelease { keycode: 0x04 };
-        let result = manager.queue_event(key_release, 150);
+        let result = manager.queue(key_release, 150);
         let (events, _) = result.expect("key release should flush immediately");
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], Event::KeyRelease { keycode: 0x04 }));

@@ -658,7 +658,7 @@ mod tests {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
-    use crate::platform::shared::quic::endpoint::QuicEndpoint;
+    use crate::platform::shared::quic::endpoint::Endpoint;
 
     #[test]
     fn quic_endpoint_creation_works() {
@@ -672,7 +672,7 @@ mod endpoint_tests {
         rt.block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let cert_store = CertificateStore::load_or_create(dir.path()).unwrap();
-            let endpoint = QuicEndpoint::new(0, "test-peer", cert_store);
+            let endpoint = Endpoint::create(cert_store, "test-peer", 0);
 
             if let Err(e) = endpoint {
                 panic!("failed to create endpoint: {e:?}");

@@ -1,4 +1,5 @@
-//! PeerRegistry implementation.
+//! PeerRegistry: peer records plus the address→peer-id map. Both a peer's
+//! advertised address and its ephemeral connection address resolve here.
 
 use crate::core::config::ReleaseTapKey;
 use crate::core::peer_state::{PeerRuntimeStateSnapshot, TransportReachability};
@@ -8,22 +9,22 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::peer_info::PeerInfo;
-use super::session::{SessionState, session_state_to_connection_status};
+use super::peer_info::PeerRecord;
+use super::session::{Reachability, SessionState};
 
 #[derive(Default)]
 struct PeerRegistryState {
-    peers: HashMap<String, PeerInfo>,
+    peers: HashMap<String, PeerRecord>,
     peer_id_by_addr: HashMap<SocketAddr, String>,
 }
 
 impl PeerRegistryState {
-    fn peer_for_addr_mut(&mut self, addr: SocketAddr) -> Option<&mut PeerInfo> {
+    fn peer_for_addr_mut(&mut self, addr: SocketAddr) -> Option<&mut PeerRecord> {
         let peer_id = self.peer_id_by_addr.get(&addr)?.clone();
         self.peers.get_mut(&peer_id)
     }
 
-    fn peer_for_addr(&self, addr: SocketAddr) -> Option<&PeerInfo> {
+    fn peer_for_addr(&self, addr: SocketAddr) -> Option<&PeerRecord> {
         let peer_id = self.peer_id_by_addr.get(&addr)?;
         self.peers.get(peer_id)
     }
@@ -85,7 +86,7 @@ impl PeerRegistry {
             .lock()
             .unwrap()
             .peer_for_addr(addr)
-            .map(|peer| peer.platform)
+            .map(|peer| peer.platform_family)
             .unwrap_or(PlatformFamily::LOCAL)
     }
 
@@ -100,7 +101,7 @@ impl PeerRegistry {
             .map(PlatformFamily::from_os_str)
             .unwrap_or(PlatformFamily::LOCAL);
         let mut state = self.state.lock().unwrap();
-        let previous_addr = state.peers.get(peer_id).and_then(|peer| peer.addr);
+        let previous_addr = state.peers.get(peer_id).and_then(|peer| peer.primary_addr);
         if let Some(old_addr) = previous_addr {
             state.peer_id_by_addr.remove(&old_addr);
         }
@@ -108,29 +109,28 @@ impl PeerRegistry {
         if let Some(previous_peer_id) = state.peer_id_by_addr.insert(addr, peer_id.to_string())
             && previous_peer_id != peer_id
             && let Some(previous_peer) = state.peers.get_mut(&previous_peer_id)
-            && previous_peer.addr == Some(addr)
+            && previous_peer.primary_addr == Some(addr)
         {
-            previous_peer.addr = None;
+            previous_peer.primary_addr = None;
         }
 
-        let peer = state.peers.entry(peer_id.to_string()).or_insert_with(|| PeerInfo {
+        let peer = state.peers.entry(peer_id.to_string()).or_insert_with(|| PeerRecord {
             peer_id: peer_id.to_string(),
-            name: name.to_string(),
-            addr: Some(addr),
-            last_recv_us: 0,
-            timed_out: false,
+            display_name: name.to_string(),
+            primary_addr: Some(addr),
+            last_received_us: 0,
+            is_timed_out: false,
             session_state: SessionState::None,
-            session_state_changed_at_us: 0,
-            screen: None,
+            session_changed_us: 0,
+            screen_name: None,
             display_bounds: None,
-            platform: platform_family,
+            platform_family,
         });
 
         peer.peer_id = peer_id.to_string();
-        peer.name = name.to_string();
-        peer.addr = Some(addr);
-        peer.platform = platform_family;
-
+        peer.display_name = name.to_string();
+        peer.primary_addr = Some(addr);
+        peer.platform_family = platform_family;
     }
 
     pub(crate) fn register_conn_addr(&self, addr: SocketAddr, peer_id: &str) {
@@ -141,9 +141,11 @@ impl PeerRegistry {
             .insert(addr, peer_id.to_string());
     }
 
-    pub(crate) fn clear_conn_addr_for_peer(&self, peer_id: &str) {
+    /// Removes this peer's connection addresses, keeping its advertised
+    /// (primary) address mapping.
+    pub(crate) fn clear_conn_addrs(&self, peer_id: &str) {
         let mut state = self.state.lock().unwrap();
-        let primary_addr = state.peers.get(peer_id).and_then(|p| p.addr);
+        let primary_addr = state.peers.get(peer_id).and_then(|p| p.primary_addr);
         state
             .peer_id_by_addr
             .retain(|addr, id| id != peer_id || Some(*addr) == primary_addr);
@@ -169,13 +171,13 @@ impl PeerRegistry {
             .collect()
     }
 
-    pub(crate) fn peer_addr(&self, peer_id: &str) -> Option<SocketAddr> {
+    pub(crate) fn primary_addr(&self, peer_id: &str) -> Option<SocketAddr> {
         self.state
             .lock()
             .unwrap()
             .peers
             .get(peer_id)
-            .and_then(|peer| peer.addr)
+            .and_then(|peer| peer.primary_addr)
     }
 
     pub(crate) fn peer_id_for_addr(&self, addr: SocketAddr) -> Option<String> {
@@ -187,77 +189,73 @@ impl PeerRegistry {
             .cloned()
     }
 
-    pub(crate) fn mark_packet_received(&self, addr: SocketAddr, now_us: u64) {
+    pub(crate) fn touch_received_at(&self, addr: SocketAddr, now_us: u64) {
         if let Some(peer) = self.state.lock().unwrap().peer_for_addr_mut(addr) {
-            peer.last_recv_us = now_us;
+            peer.last_received_us = now_us;
         }
     }
 
-    pub(crate) fn mark_peer_reachable(&self, addr: SocketAddr) -> bool {
+    pub(crate) fn touch_received_for(&self, peer_id: &str, now_us: u64) {
+        if let Some(peer) = self.state.lock().unwrap().peers.get_mut(peer_id) {
+            peer.last_received_us = now_us;
+        }
+    }
+
+    /// Returns whether the peer was timed out (the reachable edge).
+    pub(crate) fn mark_reachable_at(&self, addr: SocketAddr) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(peer) = state.peer_for_addr_mut(addr) else {
             return false;
         };
-        let was_timed_out = peer.timed_out;
-        peer.timed_out = false;
+        let was_timed_out = peer.is_timed_out;
+        peer.is_timed_out = false;
         was_timed_out
     }
 
-    pub(crate) fn mark_packet_received_by_peer_id(&self, peer_id: &str, now_us: u64) {
-        if let Some(peer) = self.state.lock().unwrap().peers.get_mut(peer_id) {
-            peer.last_recv_us = now_us;
-        }
-    }
-
-    pub(crate) fn mark_peer_reachable_by_peer_id(&self, peer_id: &str) -> bool {
+    pub(crate) fn mark_reachable_for(&self, peer_id: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(peer) = state.peers.get_mut(peer_id) else {
             return false;
         };
-        let was_timed_out = peer.timed_out;
-        peer.timed_out = false;
+        let was_timed_out = peer.is_timed_out;
+        peer.is_timed_out = false;
         was_timed_out
     }
 
-    pub(crate) fn mark_peer_timed_out(&self, addr: SocketAddr) -> bool {
+    /// Returns true only on the reachable→timed-out edge.
+    pub(crate) fn mark_timed_out_at(&self, addr: SocketAddr) -> bool {
         let mut state = self.state.lock().unwrap();
         let Some(peer) = state.peer_for_addr_mut(addr) else {
             return false;
         };
-        let was_timed_out = peer.timed_out;
-        peer.timed_out = true;
+        let was_timed_out = peer.is_timed_out;
+        peer.is_timed_out = true;
         !was_timed_out
     }
 
-    pub(crate) fn is_peer_timed_out(&self, addr: SocketAddr) -> bool {
+    pub(crate) fn is_timed_out_at(&self, addr: SocketAddr) -> bool {
         self.state
             .lock()
             .unwrap()
             .peer_for_addr(addr)
-            .is_some_and(|peer| peer.timed_out)
+            .is_some_and(|peer| peer.is_timed_out)
     }
 
-    pub(crate) fn initialize_peer_timeout(&self, addr: SocketAddr, now_us: u64) {
+    pub(crate) fn seed_timeout(&self, addr: SocketAddr, now_us: u64) {
         if let Some(peer) = self.state.lock().unwrap().peer_for_addr_mut(addr)
-            && peer.last_recv_us == 0
-            && peer.session_state_changed_at_us == 0
+            && peer.last_received_us == 0
+            && peer.session_changed_us == 0
         {
-            peer.session_state_changed_at_us = now_us.max(1);
+            peer.session_changed_us = now_us.max(1);
         }
     }
 
-    pub(crate) fn peer_timeout_reference_us(&self, addr: SocketAddr) -> u64 {
+    pub(crate) fn timeout_reference_us(&self, addr: SocketAddr) -> u64 {
         self.state
             .lock()
             .unwrap()
             .peer_for_addr(addr)
-            .map(|peer| {
-                if peer.last_recv_us > 0 {
-                    peer.last_recv_us
-                } else {
-                    peer.session_state_changed_at_us
-                }
-            })
+            .map(|peer| peer.timeout_reference_us())
             .unwrap_or(0)
     }
 
@@ -267,7 +265,7 @@ impl PeerRegistry {
             && peer.session_state != SessionState::Connected
         {
             peer.session_state = SessionState::OutgoingPending;
-            peer.session_state_changed_at_us = now_us;
+            peer.session_changed_us = now_us;
         }
     }
 
@@ -275,9 +273,9 @@ impl PeerRegistry {
         let mut state = self.state.lock().unwrap();
         if let Some(peer) = state.peers.get_mut(peer_id) {
             peer.session_state = SessionState::Connected;
-            peer.session_state_changed_at_us = now_us;
-            peer.last_recv_us = now_us;
-            peer.timed_out = false;
+            peer.session_changed_us = now_us;
+            peer.last_received_us = now_us;
+            peer.is_timed_out = false;
         }
     }
 
@@ -311,31 +309,30 @@ impl PeerRegistry {
             SessionState::Connected | SessionState::OutgoingPending
         ) {
             peer.session_state = SessionState::None;
-            peer.session_state_changed_at_us = now_us;
+            peer.session_changed_us = now_us;
         }
-
     }
 
-    pub(crate) fn get_peer_runtime_state(&self) -> Vec<PeerRuntimeStateSnapshot> {
+    /// Sorted snapshot listing of peers that have a primary address.
+    pub(crate) fn peer_listing(&self) -> Vec<PeerRuntimeStateSnapshot> {
         let state = self.state.lock().unwrap();
         let mut runtime: Vec<_> = state
             .peers
             .values()
             .filter_map(|peer| {
-                let addr = peer.addr?;
+                let addr = peer.primary_addr?;
                 Some(PeerRuntimeStateSnapshot {
                     peer_id: peer.peer_id.clone(),
-                    name: peer.name.clone(),
+                    name: peer.display_name.clone(),
                     addr: addr.to_string(),
-                    transport_reachability: if peer.timed_out {
-                        TransportReachability::TimedOut
-                    } else {
-                        TransportReachability::Reachable
+                    transport_reachability: match peer.reachability() {
+                        Reachability::TimedOut => TransportReachability::TimedOut,
+                        Reachability::Reachable => TransportReachability::Reachable,
                     },
-                    connection_status: session_state_to_connection_status(peer.session_state),
-                    last_transport_rx_ms: (peer.last_recv_us > 0)
-                        .then_some(peer.last_recv_us / 1000),
-                    screen: peer.screen.clone(),
+                    connection_status: peer.connection_status(),
+                    last_transport_rx_ms: (peer.last_received_us > 0)
+                        .then_some(peer.last_received_us / 1000),
+                    screen: peer.screen_name.clone(),
                     virtual_bounds: peer.display_bounds,
                 })
             })
@@ -345,13 +342,13 @@ impl PeerRegistry {
         runtime
     }
 
-    pub(crate) fn update_peer_display_bounds(&self, peer_id: &str, bounds: Option<DisplayBounds>) {
+    pub(crate) fn update_display_bounds(&self, peer_id: &str, bounds: Option<DisplayBounds>) {
         if let Some(peer) = self.state.lock().unwrap().peers.get_mut(peer_id) {
             peer.display_bounds = bounds;
         }
     }
 
-    pub(crate) fn peer_display_bounds(&self, peer_id: &str) -> Option<DisplayBounds> {
+    pub(crate) fn display_bounds(&self, peer_id: &str) -> Option<DisplayBounds> {
         self.state
             .lock()
             .unwrap()
@@ -376,7 +373,7 @@ impl PeerRegistry {
             .lock()
             .unwrap()
             .peer_for_addr(addr)
-            .map(|p| p.last_recv_us)
+            .map(|p| p.last_received_us)
             .unwrap_or(0)
     }
 }
@@ -392,17 +389,14 @@ mod tests {
         let listening_addr: SocketAddr = "192.168.1.50:51820".parse().unwrap();
         let connection_addr: SocketAddr = "192.168.1.50:58123".parse().unwrap();
 
-        // 1. Peer discovered via mDNS with listening port
         registry.add_peer("peer-mac", "Mac", listening_addr, Some("macos"));
         assert_eq!(
             registry.peer_id_for_addr(listening_addr).as_deref(),
             Some("peer-mac")
         );
 
-        // 2. Peer connects inbound from ephemeral connection port
         registry.register_conn_addr(connection_addr, "peer-mac");
 
-        // Both listening address (used by layout) and ephemeral address (used by QUIC conn) resolve
         assert_eq!(
             registry.peer_id_for_addr(listening_addr).as_deref(),
             Some("peer-mac")
@@ -413,4 +407,3 @@ mod tests {
         );
     }
 }
-

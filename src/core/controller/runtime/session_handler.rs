@@ -68,7 +68,7 @@ impl RunningController {
                 certificate: _,
             } => {
                 if !auto_connect {
-                    ctx.session.close_duplicate_connection(
+                    ctx.session.close_duplicate(
                         Arc::clone(&conn),
                         b"peer unpaired",
                     );
@@ -92,7 +92,7 @@ impl RunningController {
                         existing.direction,
                         ConnectedPeerDirection::Inbound,
                     ) {
-                        let _ = ctx.session.promote_connection(&peer_id, Arc::clone(&conn));
+                        let _ = ctx.session.promote(&peer_id, Arc::clone(&conn));
                         let edge = ctx.peers.configured_edge(&peer_id);
                         let peer_ref = PeerRefSnapshot {
                             peer_id: peer_id.clone(),
@@ -128,7 +128,7 @@ impl RunningController {
                             "duplicate session resolved: keeping inbound"
                         );
                     } else {
-                        ctx.session.close_duplicate_connection(
+                        ctx.session.close_duplicate(
                             Arc::clone(&conn),
                             b"duplicate: existing session preferred",
                         );
@@ -138,7 +138,7 @@ impl RunningController {
                         );
                     }
                 } else {
-                    let _ = ctx.session.promote_connection(&peer_id, Arc::clone(&conn));
+                    let _ = ctx.session.promote(&peer_id, Arc::clone(&conn));
                     ctx.peers.set_idle(&peer_id);
                     let edge = ctx.peers.configured_edge(&peer_id);
                     let peer_ref = PeerRefSnapshot {
