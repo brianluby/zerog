@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::platform::{DisplayBounds, PeerEdge};
+pub use crate::core::platform::{DisplayBounds, PeerEdge};
 
 /// Current protocol version. Peers with mismatched versions will reject packets.
 pub const PROTOCOL_VERSION: u8 = 14;
@@ -31,9 +31,6 @@ pub enum PeerState {
     LocalControl,
     /// Peer is under remote control from another peer.
     RemoteControl,
-}
-
-impl PeerState {
 }
 
 /// A single peer's position in the visual layout grid.
@@ -183,7 +180,7 @@ pub enum Event {
         echo_mono_us: u64,
     },
     /// Layout topology update.
-    LayoutUpdate(LayoutUpdateEvent),
+    LayoutUpdate { update: LayoutUpdateEvent },
     /// Legacy packet handshake request retained for wire decoding.
     ConnectionRequest {
         /// Stable identity of the peer requesting connection.
@@ -250,9 +247,9 @@ pub enum Event {
         content: String,
         /// Sequence number for ACK-based deduplication.
         sequence: u64,
-        /// SHA-256 truncated hash (first 64 bits) of content for integrity verification.
+        /// SipHash-1-3 (keys 0, 0) hash of content for integrity verification.
         content_hash: u64,
-        /// Timestamp when this clipboard was originally set (milliseconds since epoch).
+        /// Timestamp when this clipboard was originally set (microseconds since epoch).
         timestamp: u64,
     },
     /// Acknowledgment for clipboard receipt.
@@ -301,16 +298,6 @@ pub enum Event {
         /// from an earlier session are ignored.
         motion_session_id: u64,
     },
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ClipboardError {
-    #[error("Clipboard content too large: {size} bytes (max {max})")]
-    ContentTooLarge { size: usize, max: usize },
-    #[error("Hash verification failed")]
-    HashMismatch,
-    #[error("Timestamp verification failed - stale content rejected")]
-    StaleContent { local_ts: u64, remote_ts: u64 },
 }
 
 /// Wire packet containing batched events.
@@ -362,7 +349,7 @@ mod wire_format_tests {
             Event::Heartbeat { .. } => "Heartbeat",
             Event::Ping { .. } => "Ping",
             Event::Pong { .. } => "Pong",
-            Event::LayoutUpdate(_) => "LayoutUpdate",
+            Event::LayoutUpdate { .. } => "LayoutUpdate",
             Event::ConnectionRequest { .. } => "ConnectionRequest",
             Event::ConnectionAccept { .. } => "ConnectionAccept",
             Event::ConnectionReject { .. } => "ConnectionReject",
@@ -443,7 +430,7 @@ mod wire_format_tests {
                 nonce: 0x1122_3344_5566_7788,
                 echo_mono_us: 123_000,
             },
-            Event::LayoutUpdate(LayoutUpdateEvent {
+            Event::LayoutUpdate { update: LayoutUpdateEvent {
                 version: 3,
                 editor_id: 0xDEAD_BEEF,
                 timestamp: 1_700_000_000_123,
@@ -461,7 +448,7 @@ mod wire_format_tests {
                         y: -1,
                     },
                 ],
-            }),
+            } },
             Event::ConnectionRequest {
                 peer_id: "peer-a".to_string(),
                 peer_name: "Desk".to_string(),

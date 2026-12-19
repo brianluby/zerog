@@ -186,7 +186,7 @@ fn handle_received_event(
                 }],
             );
         }
-        Event::LayoutUpdate(update) => handle_layout_update(ctx, addr, update),
+        Event::LayoutUpdate { update } => handle_layout_update(ctx, addr, update),
         Event::ConnectionRequest { .. }
         | Event::ConnectionAccept { .. }
         | Event::ConnectionReject { .. } => {

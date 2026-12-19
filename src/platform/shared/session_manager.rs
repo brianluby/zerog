@@ -604,7 +604,7 @@ impl crate::core::platform::SessionEngine for SessionManager {
         let update = self.add_local_layout_origin(update);
         network.set_current_layout_update(Some(update.clone()));
         network.flush_pending_input_now()?;
-        network.broadcast_packet(vec![Event::LayoutUpdate(update)])?;
+        network.broadcast_packet(vec![Event::LayoutUpdate { update }])?;
         Ok(())
     }
 

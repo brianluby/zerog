@@ -38,7 +38,7 @@ pub(crate) fn process_network_event_internal(
         | Event::Heartbeat { .. }
         | Event::Ping { .. }
         | Event::Pong { .. }
-        | Event::LayoutUpdate(_)
+        | Event::LayoutUpdate { .. }
         | Event::ConnectionRequest { .. }
         | Event::ConnectionAccept { .. }
         | Event::ConnectionReject { .. }

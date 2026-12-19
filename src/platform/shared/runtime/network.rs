@@ -41,8 +41,7 @@ use super::super::metrics::MetricsTracker;
 use super::super::network::batching::BatchManager;
 use super::super::network::registry_impl::PeerRegistry;
 use super::super::quic::{PeerConnection, QuicEndpoint};
-pub(crate) use super::transport::is_idempotent_control_event;
-use super::transport::{EventClass, classify, is_input_event};
+use super::transport::is_input_event;
 
 /// Interval between heartbeat messages to peers.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
@@ -112,7 +111,7 @@ pub(crate) struct NetworkState {
     ///
     /// With QUIC, each peer pair may have two connections (one initiated by
     /// each side), and the remote address on the accepted connection is an
-    /// ephemeral port—not the peer's listen port. This mapping lets us
+    /// ephemeral portâ€”not the peer's listen port. This mapping lets us
     /// identify which peer owns a given connection address so that
     /// `mark_packet_received` / `mark_peer_reachable` succeed regardless
     /// of which connection a datagram arrives on.
@@ -370,7 +369,7 @@ impl NetworkState {
         self.peers.mark_peer_reachable(addr)
     }
 
-    /// Register a QUIC connection remote address → peer_id mapping.
+    /// Register a QUIC connection remote address â†’ peer_id mapping.
     ///
     /// Called when we know which peer a connection address belongs to
     pub(crate) fn register_conn_addr(&self, addr: SocketAddr, peer_id: &str) {
@@ -547,23 +546,14 @@ impl NetworkState {
 
         let packet = self.build_packet(events);
         let encoded = self.serialize_packet(&packet)?;
-        let has_reliable = packet.events.iter().any(|event| {
-            matches!(
-                classify(event),
-                EventClass::InputReliable | EventClass::ReliableControl
-            )
-        });
-        let has_non_idempotent = packet.events.iter().any(|event| {
-            matches!(
-                classify(event),
-                EventClass::InputReliable | EventClass::ReliableControl
-            ) && !is_idempotent_control_event(event)
-        });
+        let (send_datagram, send_stream) = super::transport::send_plan(
+            &packet.events,
+            encoded.len(),
+            super::super::quic::max_datagram_size(),
+        );
 
-        if has_non_idempotent {
-            self.queue_control(conn, encoded)?;
-        } else if has_reliable {
-            if encoded.len() <= super::super::quic::max_datagram_size() {
+        if send_stream {
+            if send_datagram {
                 let _ = conn.send_datagram(encoded.clone());
             }
             self.queue_control(conn, encoded)?;
@@ -615,44 +605,29 @@ impl NetworkState {
         let packet = self.build_packet(events);
         let encoded = self.serialize_packet(&packet)?;
 
-        let has_reliable = packet.events.iter().any(|event| {
-            matches!(
-                classify(event),
-                EventClass::InputReliable | EventClass::ReliableControl
-            )
-        });
-        let has_non_idempotent = packet.events.iter().any(|event| {
-            matches!(
-                classify(event),
-                EventClass::InputReliable | EventClass::ReliableControl
-            ) && !is_idempotent_control_event(event)
-        });
-        let connection = self.connection_for_addr(addr);
+        // Worst-event-wins plan (transport::send_plan): non-idempotent
+        // reliable events (keys/buttons) go stream-only so they are never
+        // processed twice; idempotent reliable control is dual-path
+        // (datagram first for latency, stream as guaranteed backup);
+        // unreliable-only packets are datagram-only, fragmented if oversized.
+        let (send_datagram, send_stream) = super::transport::send_plan(
+            &packet.events,
+            encoded.len(),
+            super::super::quic::max_datagram_size(),
+        );
+        let connection = self
+            .connection_for_addr(addr)
+            .ok_or_else(|| anyhow::anyhow!("no QUIC connection to {}", addr))?;
 
-        if has_non_idempotent {
-            // Key/button events: stream-only to prevent double-processing.
-            // These are NOT idempotent - receiving twice would cause double-typing.
-            let connection =
-                connection.ok_or_else(|| anyhow::anyhow!("no QUIC connection to {}", addr))?;
-            self.queue_control(&connection, encoded)?;
-        } else if has_reliable {
-            // Idempotent control events: dual-path for low latency + reliability.
-            // Datagram arrives first, stream provides guaranteed backup.
-            let connection =
-                connection.ok_or_else(|| anyhow::anyhow!("no QUIC connection to {}", addr))?;
-            if encoded.len() <= super::super::quic::max_datagram_size() {
+        if send_stream {
+            if send_datagram {
                 let _ = connection.send_datagram(encoded.clone());
             }
             self.queue_control(&connection, encoded)?;
+        } else if encoded.len() > super::super::quic::max_datagram_size() {
+            self.send_split_datagrams(&connection, encoded)?;
         } else {
-            let conn =
-                connection.ok_or_else(|| anyhow::anyhow!("no QUIC connection to {}", addr))?;
-
-            if encoded.len() > super::super::quic::max_datagram_size() {
-                self.send_split_datagrams(&conn, encoded)?;
-            } else {
-                conn.send_datagram(encoded)?;
-            }
+            connection.send_datagram(encoded)?;
         }
 
         self.last_send_us.store(packet.t_mono_us, Ordering::Relaxed);
@@ -956,7 +931,7 @@ fn log_outbound_events(addr: Option<SocketAddr>, events: &[Event]) {
             Event::Heartbeat { .. }
             | Event::Ping { .. }
             | Event::Pong { .. }
-            | Event::LayoutUpdate(_)
+            | Event::LayoutUpdate { .. }
             | Event::ClipboardText { .. }
             | Event::ClipboardAck { .. }
             | Event::ClipboardSyncRequest { .. }
