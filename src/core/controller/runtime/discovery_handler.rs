@@ -67,7 +67,9 @@ impl RunningController {
                 }
                 let peer_id = peer.peer_id.clone();
                 ctx.peers.remember_discovered(peer.clone());
-                let snapshots = ctx.peers.snapshots(ctx.local_peer_id);
+                let snapshots = ctx
+                    .peers
+                    .snapshots(ctx.local_peer_id, &ctx.config_store.snapshot());
                 let _ = ctx.updates.send(PeerUpdate::Discovered(snapshots));
 
                 let decision = dial_decision(
@@ -101,9 +103,10 @@ impl RunningController {
                         );
                     }
                 }
-                let _ = ctx
-                    .updates
-                    .send(PeerUpdate::Discovered(ctx.peers.snapshots(ctx.local_peer_id)));
+                let _ = ctx.updates.send(PeerUpdate::Discovered(
+                    ctx.peers
+                        .snapshots(ctx.local_peer_id, &ctx.config_store.snapshot()),
+                ));
             }
             DiscoveryEvent::Removed { peer_id, .. } => {
                 ctx.peers.expire_discovered(&peer_id);
@@ -152,7 +155,7 @@ mod tests {
     #[test]
     fn connected_or_in_flight_never_redials() {
         for dial in [
-            DialState::Connecting(Instant::now()),
+            DialState::Connecting { attempt: 1 },
             DialState::Pairing,
         ] {
             assert_eq!(
@@ -186,7 +189,9 @@ mod tests {
                 &peer("b-remote"),
                 true,
                 false,
-                DialState::Backoff(Instant::now())
+                DialState::Backoff {
+                    retry_at: Instant::now(),
+                }
             ),
             DialDecision::ListedOnly
         );

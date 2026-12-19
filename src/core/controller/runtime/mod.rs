@@ -27,11 +27,11 @@ pub(super) enum ControllerEvent {
     },
     ConnectFailed {
         peer_id: String,
-        attempt: Instant,
+        attempt: u64,
     },
     PeerUnpaired {
         peer_id: String,
-        attempt: Option<Instant>,
+        attempt: Option<u64>,
     },
     PairingDecision {
         peer_id: String,
@@ -42,7 +42,7 @@ pub(super) enum ControllerEvent {
         connected: crate::core::controller::peers::ConnectedPeer,
         certificate: Vec<u8>,
         connection: std::sync::Arc<crate::quic::TrackedConnection>,
-        attempt: Instant,
+        attempt: u64,
     },
     Discovery(DiscoveryEvent),
 }
@@ -53,6 +53,7 @@ pub(super) enum ControllerTaskEvent {
 
 pub(super) struct RuntimeContext<'a> {
     pub(super) local_peer_id: &'a str,
+    pub(super) config_store: crate::core::controller::config_state::ConfigStore,
     pub(super) peers: std::sync::Arc<crate::core::controller::peers::PeerStore>,
     pub(super) updates: std::sync::Arc<tokio::sync::broadcast::Sender<crate::core::controller::events::PeerUpdate>>,
     pub(super) connector: crate::core::controller::peer_connector::SharedPeerConnector,

@@ -159,7 +159,6 @@ impl RunningController {
             background_tasks: JoinSet::new(),
             endpoint: Arc::clone(&quic_endpoint),
             pending_pairings: std::collections::HashMap::new(),
-            pending_outbound_pairings: std::collections::HashMap::new(),
         };
         let loop_input = ControllerLoopInput {
             discovery_rx,
@@ -214,7 +213,7 @@ impl RunningController {
     }
 
     pub(crate) fn connect_address(&self, addr: std::net::SocketAddr) -> CoreResult<()> {
-        if let Some(existing_peer_id) = self.peers.find_peer_by_addr(addr) {
+        if let Some(existing_peer_id) = self.peers.find_by_address(addr) {
             return self.connect_peer(&existing_peer_id);
         }
 
@@ -338,7 +337,7 @@ impl RunningController {
         if let Some(sync) = self.transfer_sync() {
             sync.notify_peer_disconnected(Some(peer_id));
         }
-        let connected = self.peers.remove_connected(peer_id);
+        let connected = self.peers.forget_connected(peer_id);
         if connected.is_some() {
             let _ = self.updates.send(PeerUpdate::ConnectionLost {
                 peer_id: peer_id.to_string(),
@@ -366,7 +365,7 @@ impl RunningController {
             .session
             .unpair_peer(peer_id)
             .map_err(|e| CoreError::Connection(e.to_string()));
-        let connected = self.peers.remove_connected(peer_id);
+        let connected = self.peers.forget_connected(peer_id);
         if connected.is_some() {
             let _ = self.updates.send(PeerUpdate::ConnectionLost {
                 peer_id: peer_id.to_string(),

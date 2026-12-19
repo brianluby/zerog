@@ -15,15 +15,25 @@ use tokio::sync::mpsc;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinSet;
 
-pub(super) struct PendingPairing {
-    pub(super) name: String,
-    pub(super) addr: std::net::SocketAddr,
-    pub(super) conn: Arc<crate::quic::TrackedConnection>,
-    pub(super) display_bounds: Option<crate::core::platform::DisplayBounds>,
-    pub(super) display_rects: Vec<crate::core::platform::DisplayBounds>,
-    pub(super) platform: Option<String>,
-    pub(super) listen_port: Option<u16>,
-    pub(super) certificate: Vec<u8>,
+/// A pairing waiter parked by the loop until the user (inbound) or the
+/// remote (outbound) decides. Keyed by peer id; parking a new waiter for a
+/// peer supersedes the old one.
+pub(super) enum PendingPairing {
+    Inbound {
+        name: String,
+        addr: std::net::SocketAddr,
+        conn: Arc<crate::quic::TrackedConnection>,
+        display_bounds: Option<crate::core::platform::DisplayBounds>,
+        display_rects: Vec<crate::core::platform::DisplayBounds>,
+        platform: Option<String>,
+        listen_port: Option<u16>,
+        certificate: Vec<u8>,
+    },
+    Outbound {
+        discovered: DiscoveredPeer,
+        connected: crate::core::controller::peers::ConnectedPeer,
+        certificate: Vec<u8>,
+    },
 }
 
 pub(super) struct ControllerLoop {
@@ -37,14 +47,6 @@ pub(super) struct ControllerLoop {
     pub(super) background_tasks: JoinSet<ControllerTaskEvent>,
     pub(super) endpoint: Arc<Endpoint>,
     pub(super) pending_pairings: HashMap<String, PendingPairing>,
-    pub(super) pending_outbound_pairings: HashMap<
-        String,
-        (
-            DiscoveredPeer,
-            crate::core::controller::peers::ConnectedPeer,
-            Vec<u8>,
-        ),
-    >,
 }
 
 pub(super) struct ControllerLoopInput {
@@ -184,12 +186,37 @@ impl ControllerLoop {
     fn context(&mut self) -> RuntimeContext<'_> {
         RuntimeContext {
             local_peer_id: &self.local_peer_id,
+            config_store: self.config_store.clone(),
             peers: Arc::clone(&self.peers),
             updates: Arc::clone(&self.updates),
             connector: Arc::clone(&self.connector),
             session: Arc::clone(&self.session),
             controller_tx: self.controller_tx.clone(),
             background_tasks: &mut self.background_tasks,
+        }
+    }
+
+    fn peer_snapshots(&self) -> Vec<crate::core::api::PeerSnapshot> {
+        self.peers
+            .snapshots(&self.local_peer_id, &self.config_store.snapshot())
+    }
+
+    /// Closes out a waiter replaced by a fresher one for the same peer (§B6/A20).
+    fn supersede_waiter(&mut self, waiter: PendingPairing) {
+        match waiter {
+            PendingPairing::Inbound { conn, .. } => {
+                self.session.close_duplicate(conn, b"pairing superseded by new attempt");
+            }
+            PendingPairing::Outbound { connected, .. } => {
+                let _ = self.session.notify_pairing_cancelled(connected.listen_addr);
+                let _ = self.session.remove_peer(&connected.peer_id);
+            }
+        }
+    }
+
+    fn park_pairing(&mut self, peer_id: String, waiter: PendingPairing) {
+        if let Some(old) = self.pending_pairings.insert(peer_id, waiter) {
+            self.supersede_waiter(old);
         }
     }
 
@@ -211,19 +238,32 @@ impl ControllerLoop {
 
         match &event {
             SessionEvent::SessionPairingPending { peer_id } => {
-                if !self.pending_outbound_pairings.contains_key(peer_id) {
+                if !matches!(
+                    self.pending_pairings.get(peer_id),
+                    Some(PendingPairing::Outbound { .. })
+                ) {
                     return;
                 }
                 self.peers.set_pairing(peer_id);
-                let _ = self.updates.send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
+                let _ = self.updates.send(PeerUpdate::Discovered(self.peer_snapshots()));
                 return;
             }
             SessionEvent::SessionPairingApproved { peer_id } => {
                 // Only an outstanding outbound waiter may complete pairing.
                 // A stray approval (or one arriving after Cancel) must not
                 // flip pairing state or rebroadcast config.
-                let Some((discovered, connected, certificate)) =
-                    self.pending_outbound_pairings.remove(peer_id)
+                if !matches!(
+                    self.pending_pairings.get(peer_id),
+                    Some(PendingPairing::Outbound { .. })
+                ) {
+                    return;
+                }
+                let Some(PendingPairing::Outbound {
+                    discovered,
+                    connected,
+                    certificate,
+                    ..
+                }) = self.pending_pairings.remove(peer_id)
                 else {
                     return;
                 };
@@ -231,7 +271,9 @@ impl ControllerLoop {
                 // (the remote auto-accepted because it still trusts us). Only
                 // broadcast a config change when pairing state actually flips.
                 let was_paired = self.config_store.snapshot().is_peer_paired(peer_id);
+                let mut is_paired_after = was_paired;
                 if let Ok(updated) = self.config_store.pair_peer(peer_id) {
+                    is_paired_after = updated.is_peer_paired(peer_id);
                     if !was_paired {
                         let _ = self.updates.send(PeerUpdate::ConfigChanged(updated));
                     }
@@ -248,6 +290,7 @@ impl ControllerLoop {
                     &self.session,
                     &self.peers,
                     &self.updates,
+                    is_paired_after,
                 ) {
                     tracing::warn!(error = %error, peer_id = %peer_id, "failed to commit outbound peer after pairing approval");
                 }
@@ -259,30 +302,33 @@ impl ControllerLoop {
             }
             SessionEvent::SessionLost { peer_id }
             | SessionEvent::SessionDisconnected { peer_id } => {
-                if self.pending_outbound_pairings.remove(peer_id).is_some() {
-                    self.peers.set_idle(peer_id);
-                    let _ = self.updates.send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
-                    let _ = self.updates.send(PeerUpdate::ConnectionLost {
-                        peer_id: peer_id.clone(),
-                    });
-                    let _ = self.updates.send(PeerUpdate::PairingResolved {
-                        peer_id: peer_id.clone(),
-                        approved: false,
-                    });
-                }
-                // The other side hung up while we were deciding (e.g. it
-                // cancelled its request). Drop our inbound waiter and hide
-                // the dialog instead of leaving it pending forever.
-                if let Some(stale) = self.pending_pairings.remove(peer_id) {
-                    self.session.close_duplicate(
-                        stale.conn,
-                        b"pairing peer disconnected",
-                    );
-                    let _ = self.updates.send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
-                    let _ = self.updates.send(PeerUpdate::PairingResolved {
-                        peer_id: peer_id.clone(),
-                        approved: false,
-                    });
+                // One waiter per peer by construction (parking supersedes):
+                // clear whichever kind is parked and hide its dialog.
+                match self.pending_pairings.remove(peer_id) {
+                    Some(PendingPairing::Outbound { .. }) => {
+                        self.peers.set_idle(peer_id);
+                        let _ = self.updates.send(PeerUpdate::Discovered(self.peer_snapshots()));
+                        let _ = self.updates.send(PeerUpdate::ConnectionLost {
+                            peer_id: peer_id.clone(),
+                        });
+                        let _ = self.updates.send(PeerUpdate::PairingResolved {
+                            peer_id: peer_id.clone(),
+                            approved: false,
+                        });
+                    }
+                    Some(PendingPairing::Inbound { conn, .. }) => {
+                        // The other side hung up while we were deciding (e.g.
+                        // it cancelled its request). Drop the inbound waiter
+                        // instead of leaving it pending forever.
+                        self.session
+                            .close_duplicate(conn, b"pairing peer disconnected");
+                        let _ = self.updates.send(PeerUpdate::Discovered(self.peer_snapshots()));
+                        let _ = self.updates.send(PeerUpdate::PairingResolved {
+                            peer_id: peer_id.clone(),
+                            approved: false,
+                        });
+                    }
+                    None => {}
                 }
             }
             _ => {}
@@ -387,10 +433,7 @@ impl ControllerLoop {
         // never cleared our inbound waiter). Replace the stale waiter so the
         // retry starts fresh instead of being rejected as a duplicate.
         if let Some(stale) = self.pending_pairings.remove(peer_id) {
-            self.session.close_duplicate(
-                stale.conn,
-                b"pairing superseded by new attempt",
-            );
+            self.supersede_waiter(stale);
         }
         if let Err(error) = self.session.promote(peer_id, Arc::clone(conn)) {
             tracing::warn!(peer_id = %peer_id, error = %error, "failed to promote inbound pairing connection");
@@ -401,9 +444,10 @@ impl ControllerLoop {
             return;
         }
         let _ = self.session.send_pairing_pending(*addr, peer_id);
+        let code = self.pairing_code_for(certificate);
         self.pending_pairings.insert(
             peer_id.clone(),
-            PendingPairing {
+            PendingPairing::Inbound {
                 name: name.clone(),
                 addr: *addr,
                 conn: Arc::clone(conn),
@@ -418,7 +462,7 @@ impl ControllerLoop {
             peer_id: peer_id.clone(),
             name: name.clone(),
             platform: platform.clone(),
-            code: self.pairing_code_for(certificate),
+            code,
             can_respond: true,
         });
     }
@@ -432,27 +476,31 @@ impl ControllerLoop {
     }
 
     fn clear_pairing_waiters(&mut self, peer_id: &str) {
-        self.pending_pairings.remove(peer_id);
-        if let Some((_, connected, _)) = self.pending_outbound_pairings.remove(peer_id) {
-            // Tell the remote our attempt ended so it drops its inbound
-            // waiter (hiding its dialog). Otherwise it could Accept after
-            // our Cancel and pair a connection we already closed.
-            let _ = self.session.notify_pairing_cancelled(connected.addr);
-            // Drop the promoted pending connection so the remote stops
-            // waiting and no late approval can complete after Cancel.
-            // Outbound pairing has no session record yet, so `remove_peer`
-            // must also close endpoint connections without a record (see
-            // `remove_peer_internal`). Best effort.
-            let _ = self.session.remove_peer(peer_id);
-            self.peers.set_idle(peer_id);
-            let _ = self.updates.send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
-            let _ = self.updates.send(PeerUpdate::ConnectionLost {
-                peer_id: peer_id.to_string(),
-            });
-            let _ = self.updates.send(PeerUpdate::PairingResolved {
-                peer_id: peer_id.to_string(),
-                approved: false,
-            });
+        match self.pending_pairings.remove(peer_id) {
+            Some(PendingPairing::Outbound { connected, .. }) => {
+                // Tell the remote our attempt ended so it drops its inbound
+                // waiter (hiding its dialog). Otherwise it could Accept after
+                // our Cancel and pair a connection we already closed.
+                let _ = self.session.notify_pairing_cancelled(connected.listen_addr);
+                // Drop the promoted pending connection so the remote stops
+                // waiting and no late approval can complete after Cancel.
+                // Outbound pairing has no session record yet, so `remove_peer`
+                // must also close endpoint connections without a record (see
+                // `remove_peer_internal`). Best effort.
+                let _ = self.session.remove_peer(peer_id);
+                self.peers.set_idle(peer_id);
+                let _ = self.updates.send(PeerUpdate::Discovered(self.peer_snapshots()));
+                let _ = self.updates.send(PeerUpdate::ConnectionLost {
+                    peer_id: peer_id.to_string(),
+                });
+                let _ = self.updates.send(PeerUpdate::PairingResolved {
+                    peer_id: peer_id.to_string(),
+                    approved: false,
+                });
+            }
+            // An inbound waiter is dropped silently (its connection is
+            // closed by the caller's session remove, if any).
+            _ => {}
         }
     }
 
@@ -470,11 +518,28 @@ impl ControllerLoop {
     }
 
     fn handle_pairing_decision(&mut self, peer_id: &str, approved: bool) {
-        let Some(pending) = self.pending_pairings.remove(peer_id) else {
+        if !matches!(
+            self.pending_pairings.get(peer_id),
+            Some(PendingPairing::Inbound { .. })
+        ) {
+            return;
+        }
+        let Some(PendingPairing::Inbound {
+            name,
+            addr,
+            conn,
+            display_bounds,
+            display_rects,
+            platform,
+            listen_port,
+            certificate,
+            ..
+        }) = self.pending_pairings.remove(peer_id)
+        else {
             return;
         };
 
-        if pending.conn.is_closed() {
+        if conn.is_closed() {
             // The remote went away after we showed the dialog (e.g. it
             // cancelled while our Allow click was in flight). Drop the
             // decision instead of pairing a dead peer.
@@ -490,10 +555,7 @@ impl ControllerLoop {
         }
 
         if !approved {
-            let _ = self.session.close_duplicate(
-                pending.conn,
-                b"pairing rejected",
-            );
+            let _ = self.session.close_duplicate(conn, b"pairing rejected");
             let _ = self.updates.send(PeerUpdate::PairingResolved {
                 peer_id: peer_id.to_string(),
                 approved: false,
@@ -501,7 +563,7 @@ impl ControllerLoop {
             return;
         }
 
-        let _ = self.session.send_pairing_approved(pending.addr, peer_id);
+        let _ = self.session.send_pairing_approved(addr, peer_id);
 
         if let Ok(updated) = self.config_store.pair_peer(peer_id) {
             let _ = self.updates.send(PeerUpdate::ConfigChanged(updated));
@@ -512,33 +574,32 @@ impl ControllerLoop {
             .cert_store()
             .lock()
             .unwrap()
-            .trust_presented(peer_id, &pending.certificate);
+            .trust_presented(peer_id, &certificate);
 
         let discovered = self.peers.discovered_peer(peer_id);
-        let port = pending
-            .listen_port
+        let port = listen_port
             .or_else(|| discovered.map(|peer| peer.primary_addr.port()))
             .unwrap_or(crate::core::policies::DEFAULT_PORT);
-        let primary_addr = std::net::SocketAddr::new(pending.addr.ip(), port);
+        let primary_addr = std::net::SocketAddr::new(addr.ip(), port);
 
-        let _ = self.session.promote(peer_id, Arc::clone(&pending.conn));
+        let _ = self.session.promote(peer_id, Arc::clone(&conn));
         let edge = self.peers.configured_edge(peer_id);
         let peer_ref = crate::core::api::PeerRefSnapshot {
             peer_id: peer_id.to_string(),
-            name: pending.name.clone(),
-            platform: pending.platform.clone(),
+            name: name.clone(),
+            platform: platform.clone(),
         };
-        let _ = self.session.add_peer(peer_ref, primary_addr, edge, pending.display_bounds, true);
+        let _ = self.session.add_peer(peer_ref, primary_addr, edge, display_bounds, true);
         self.session.mark_connection_established(peer_id);
         let connected = crate::core::controller::peers::ConnectedPeer {
             peer_id: peer_id.to_string(),
-            name: pending.name,
-            addr: primary_addr,
-            conn_addr: Some(pending.addr),
-            virtual_bounds: pending.display_bounds,
-            display_rects: pending.display_rects,
-            direction: crate::core::controller::peers::ConnectedPeerDirection::Inbound,
-            platform: pending.platform,
+            name,
+            listen_addr: primary_addr,
+            connection_addr: Some(addr),
+            virtual_bounds: display_bounds,
+            display_rects,
+            direction: crate::core::controller::peers::ConnectionDirection::Inbound,
+            platform,
         };
         self.peers.remember_connected(connected.clone());
         let hostname = self
@@ -566,7 +627,7 @@ impl ControllerLoop {
 
         if let ControllerEvent::PeerUnpaired { peer_id, attempt } = &event {
             if let Some(attempt) = attempt
-                && self.peers.dial_state(peer_id) != DialState::Connecting(*attempt)
+                && self.peers.dial_state(peer_id) != (DialState::Connecting { attempt: *attempt })
             {
                 return;
             }
@@ -594,7 +655,7 @@ impl ControllerLoop {
             self.peers.set_idle(peer_id);
             let _ = self
                 .updates
-                .send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
+                .send(PeerUpdate::Discovered(self.peer_snapshots()));
             return;
         }
 
@@ -607,7 +668,7 @@ impl ControllerLoop {
         } = event
         {
             let peer_id = connected.peer_id.clone();
-            if self.peers.dial_state(&peer_id) != DialState::Connecting(attempt) {
+            if self.peers.dial_state(&peer_id) != (DialState::Connecting { attempt }) {
                 self.session
                     .close_duplicate(connection, b"connection cancelled");
                 return;
@@ -615,15 +676,21 @@ impl ControllerLoop {
             let name = connected.name.clone();
             let platform = connected.platform.clone();
             let code = self.pairing_code_for(&certificate);
-            self.pending_outbound_pairings
-                .insert(peer_id.clone(), (discovered, connected, certificate));
+            self.park_pairing(
+                peer_id.clone(),
+                PendingPairing::Outbound {
+                    discovered,
+                    connected,
+                    certificate,
+                },
+            );
             self.peers.set_pairing(&peer_id);
             if let Err(error) = self
                 .session
                 .promote(&peer_id, Arc::clone(&connection))
             {
                 tracing::warn!(peer_id = %peer_id, error = %error, "failed to promote outbound pairing connection");
-                self.pending_outbound_pairings.remove(&peer_id);
+                self.pending_pairings.remove(&peer_id);
                 self.session.close_duplicate(
                     connection,
                     b"failed to promote pairing connection",
@@ -643,7 +710,7 @@ impl ControllerLoop {
             });
             let _ = self
                 .updates
-                .send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
+                .send(PeerUpdate::Discovered(self.peer_snapshots()));
             return;
         }
 
@@ -660,7 +727,7 @@ impl ControllerLoop {
         RunningController::handle_controller_event(&mut ctx, event, auto_connect);
         let _ = self
             .updates
-            .send(PeerUpdate::Discovered(self.peers.snapshots(&self.local_peer_id)));
+            .send(PeerUpdate::Discovered(self.peer_snapshots()));
     }
 
     fn handle_background_result(

@@ -1,89 +1,58 @@
 use crate::core::api::{
-    DiscoveryStatusSnapshot, DisplayRectSnapshot, PeerSnapshot, VirtualBoundsSnapshot,
+    ConfigSnapshot, DiscoveryStatusSnapshot, DisplayRectSnapshot, PeerSnapshot,
+    VirtualBoundsSnapshot,
 };
 use crate::core::discovery::DiscoveredPeer;
 use crate::core::peer_state::{
     ConnectionStatus, PeerRuntimeStateSnapshot, TransportReachability,
 };
-use super::config_state::ConfigStore;
 use crate::core::platform::{DisplayBounds, EdgeAssignments, types::PeerEdge};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::RwLock;
 use std::time::Instant;
-#[derive(Debug, Clone)]
-pub(super) struct DiscoveredPeerInfo {
-    pub(super) peer_id: String,
-    pub(super) primary_addr: SocketAddr,
-    pub(super) addrs: Vec<SocketAddr>,
-    pub(super) hostname: String,
-    pub(super) fullname: String,
-    pub(super) platform: Option<String>,
-}
 
-/// Result of a fully connected peer after the outbound flow completes.
+/// Which side initiated a connected peer's session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ConnectedPeerDirection {
+pub(super) enum ConnectionDirection {
     Inbound,
     Outbound,
 }
 
-/// Result of a fully connected peer after the outbound flow completes.
+/// A fully connected peer, as committed after handshake (and pairing, when required).
 #[derive(Debug, Clone)]
 pub(super) struct ConnectedPeer {
     /// Stable identity returned by the remote handshake.
     pub(super) peer_id: String,
     /// User-visible peer name.
     pub(super) name: String,
-    /// Dialable listen address of the peer.
-    pub(super) addr: SocketAddr,
-    /// Active transient connection socket address, if distinct from `addr`.
-    pub(super) conn_addr: Option<SocketAddr>,
+    /// Dialable listen address of the peer (never the transient connection address).
+    pub(super) listen_addr: SocketAddr,
+    /// Active transient connection socket address, if distinct from `listen_addr`.
+    pub(super) connection_addr: Option<SocketAddr>,
     /// Virtual display bounds of the peer.
     pub(super) virtual_bounds: Option<DisplayBounds>,
     /// Individual display rectangles that make up the peer's desktop shape.
     pub(super) display_rects: Vec<DisplayBounds>,
     /// Whether the canonical session was accepted inbound or initiated outbound.
-    pub(super) direction: ConnectedPeerDirection,
+    pub(super) direction: ConnectionDirection,
     /// Remote operating system platform.
     pub(super) platform: Option<String>,
 }
 
-impl DiscoveredPeerInfo {
-    fn from_connected(connected: &ConnectedPeer) -> Self {
-        Self {
-            peer_id: connected.peer_id.clone(),
-            primary_addr: connected.addr,
-            addrs: vec![connected.addr],
-            hostname: connected.name.clone(),
-            fullname: format!("{}.{}", connected.peer_id, crate::core::policies::DISCOVERY_SERVICE_TYPE),
-            platform: connected.platform.clone(),
-        }
-    }
-}
-
-impl From<DiscoveredPeer> for DiscoveredPeerInfo {
-    fn from(peer: DiscoveredPeer) -> Self {
-        Self {
-            peer_id: peer.peer_id,
-            primary_addr: peer.primary_addr,
-            addrs: peer.addrs,
-            hostname: peer.hostname,
-            fullname: peer.fullname,
-            platform: peer.platform,
-        }
-    }
-}
-
-impl From<DiscoveredPeerInfo> for DiscoveredPeer {
-    fn from(peer: DiscoveredPeerInfo) -> Self {
-        Self {
-            peer_id: peer.peer_id,
-            primary_addr: peer.primary_addr,
-            addrs: peer.addrs,
-            hostname: peer.hostname,
-            fullname: peer.fullname,
-            platform: peer.platform,
+impl ConnectedPeer {
+    fn discovered(&self) -> DiscoveredPeer {
+        DiscoveredPeer {
+            peer_id: self.peer_id.clone(),
+            primary_addr: self.listen_addr,
+            addrs: vec![self.listen_addr],
+            hostname: self.name.clone(),
+            fullname: format!(
+                "{}.{}",
+                self.peer_id,
+                crate::core::policies::DISCOVERY_SERVICE_TYPE
+            ),
+            platform: self.platform.clone(),
         }
     }
 }
@@ -92,14 +61,14 @@ impl From<DiscoveredPeerInfo> for DiscoveredPeer {
 pub(super) enum DialState {
     #[default]
     Idle,
-    Connecting(Instant),
+    Connecting { attempt: u64 },
     Pairing,
-    Backoff(Instant),
+    Backoff { retry_at: Instant },
 }
 
 impl DialState {
     pub(super) fn is_dial_in_flight(&self) -> bool {
-        matches!(self, DialState::Connecting(_) | DialState::Pairing)
+        matches!(self, DialState::Connecting { .. } | DialState::Pairing)
     }
 
     pub(super) fn is_pairing(&self) -> bool {
@@ -108,39 +77,34 @@ impl DialState {
 }
 
 #[derive(Debug, Default)]
-struct PeerLifecycle {
-    discovered: Option<DiscoveredPeerInfo>,
+struct KnownPeer {
+    discovered: Option<DiscoveredPeer>,
     connected: Option<ConnectedPeer>,
-    dial_state: DialState,
+    dial: DialState,
 }
 
 #[derive(Debug, Default)]
 struct PeerRegistry {
-    peers: HashMap<String, PeerLifecycle>,
+    peers: HashMap<String, KnownPeer>,
     configured_edges: HashMap<String, PeerEdge>,
+    next_attempt: u64,
 }
 
 pub(super) struct PeerStore {
     registry: RwLock<PeerRegistry>,
-    config_store: ConfigStore,
 }
 
 impl Default for PeerStore {
     fn default() -> Self {
-        Self::new(ConfigStore::default())
+        Self::new()
     }
 }
 
 impl PeerStore {
-    pub(super) fn new(config_store: ConfigStore) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             registry: RwLock::new(PeerRegistry::default()),
-            config_store,
         }
-    }
-
-    pub(super) fn is_paired(&self, peer_id: &str) -> bool {
-        self.config_store.snapshot().is_peer_paired(peer_id)
     }
 
     pub(super) fn remember_discovered(&self, peer: DiscoveredPeer) {
@@ -160,7 +124,7 @@ impl PeerStore {
                 existing.platform = peer.platform;
             }
         } else {
-            entry.discovered = Some(peer.into());
+            entry.discovered = Some(peer);
         }
     }
 
@@ -176,10 +140,10 @@ impl PeerStore {
             if peer.connected.is_none() {
                 peer.discovered = None;
                 if peer_id.starts_with("direct-") {
-                    peer.dial_state = DialState::Idle;
+                    peer.dial = DialState::Idle;
                 }
             }
-            if peer.connected.is_none() && matches!(peer.dial_state, DialState::Idle) {
+            if peer.connected.is_none() && matches!(peer.dial, DialState::Idle) {
                 registry.peers.remove(peer_id);
             }
         }
@@ -190,14 +154,14 @@ impl PeerStore {
         registry.peers.remove(peer_id);
     }
 
-    pub(super) fn find_peer_by_addr(&self, addr: SocketAddr) -> Option<String> {
+    pub(super) fn find_by_address(&self, addr: SocketAddr) -> Option<String> {
         let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
         for (peer_id, lifecycle) in &registry.peers {
             if peer_id.starts_with("direct-") {
                 continue;
             }
             if let Some(connected) = &lifecycle.connected {
-                if connected.addr == addr || connected.conn_addr == Some(addr) {
+                if connected.listen_addr == addr || connected.connection_addr == Some(addr) {
                     return Some(peer_id.clone());
                 }
             }
@@ -210,7 +174,7 @@ impl PeerStore {
         None
     }
 
-    pub(super) fn discovered_peer(&self, peer_id: &str) -> Option<DiscoveredPeerInfo> {
+    pub(super) fn discovered_peer(&self, peer_id: &str) -> Option<DiscoveredPeer> {
         self.registry
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -249,14 +213,14 @@ impl PeerStore {
         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
         let peer = registry.peers.entry(connected.peer_id.clone()).or_default();
         match &mut peer.discovered {
-            Some(discovered) => discovered.primary_addr = connected.addr,
-            None => peer.discovered = Some(DiscoveredPeerInfo::from_connected(&connected)),
+            Some(discovered) => discovered.primary_addr = connected.listen_addr,
+            None => peer.discovered = Some(connected.discovered()),
         }
         peer.connected = Some(connected);
-        peer.dial_state = DialState::Idle;
+        peer.dial = DialState::Idle;
     }
 
-    pub(super) fn remove_connected(&self, peer_id: &str) -> Option<ConnectedPeer> {
+    pub(super) fn forget_connected(&self, peer_id: &str) -> Option<ConnectedPeer> {
         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
         let removed = registry
             .peers
@@ -301,13 +265,17 @@ impl PeerStore {
             .unwrap_or_else(|e| e.into_inner())
             .peers
             .get(peer_id)
-            .map(|peer| peer.dial_state)
+            .map(|peer| peer.dial)
             .unwrap_or(DialState::Idle)
     }
 
-    pub(super) fn set_connecting(&self, peer_id: &str) -> Instant {
-        let attempt = Instant::now();
-        self.set_dial_state(peer_id, DialState::Connecting(attempt));
+    pub(super) fn set_connecting(&self, peer_id: &str) -> u64 {
+        let attempt = {
+            let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
+            registry.next_attempt = registry.next_attempt.wrapping_add(1).max(1);
+            registry.next_attempt
+        };
+        self.set_dial_state(peer_id, DialState::Connecting { attempt });
         attempt
     }
 
@@ -315,8 +283,8 @@ impl PeerStore {
         self.set_dial_state(peer_id, DialState::Pairing);
     }
 
-    pub(super) fn set_backoff(&self, peer_id: &str, until: Instant) {
-        self.set_dial_state(peer_id, DialState::Backoff(until));
+    pub(super) fn set_backoff(&self, peer_id: &str, retry_at: Instant) {
+        self.set_dial_state(peer_id, DialState::Backoff { retry_at });
     }
 
     pub(super) fn set_idle(&self, peer_id: &str) {
@@ -329,11 +297,11 @@ impl PeerStore {
             if lifecycle.discovered.is_none()
                 && let Some(connected) = &lifecycle.connected
             {
-                lifecycle.discovered = Some(DiscoveredPeerInfo::from_connected(connected));
+                lifecycle.discovered = Some(connected.discovered());
             }
 
             lifecycle.connected = None;
-            lifecycle.dial_state = DialState::Idle;
+            lifecycle.dial = DialState::Idle;
         }
 
         registry
@@ -347,7 +315,7 @@ impl PeerStore {
             .peers
             .entry(peer_id.to_string())
             .or_default()
-            .dial_state = dial_state;
+            .dial = dial_state;
         Self::prune_peer_if_idle(&mut registry, peer_id);
     }
 
@@ -355,14 +323,18 @@ impl PeerStore {
         let should_remove = registry.peers.get(peer_id).is_some_and(|peer| {
             peer.discovered.is_none()
                 && peer.connected.is_none()
-                && matches!(peer.dial_state, DialState::Idle)
+                && matches!(peer.dial, DialState::Idle)
         });
         if should_remove {
             registry.peers.remove(peer_id);
         }
     }
 
-    pub(super) fn snapshots(&self, local_peer_id: &str) -> Vec<PeerSnapshot> {
+    pub(super) fn snapshots(
+        &self,
+        local_peer_id: &str,
+        settings: &ConfigSnapshot,
+    ) -> Vec<PeerSnapshot> {
         let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
         let mut peers = registry
             .peers
@@ -379,7 +351,7 @@ impl PeerStore {
                         (
                             connected.name.clone(),
                             hostname,
-                            connected.addr.to_string(),
+                            connected.listen_addr.to_string(),
                             connected.virtual_bounds,
                             connected.display_rects.clone(),
                             connected.platform.clone().or_else(|| {
@@ -403,14 +375,14 @@ impl PeerStore {
                     };
 
                 let is_connected = lifecycle.connected.is_some();
-                let is_paired = self.is_paired(peer_id);
+                let is_paired = settings.is_peer_paired(peer_id);
                 let connection_status = if is_connected {
                     Some("connected".to_string())
                 } else {
-                    match lifecycle.dial_state {
-                        DialState::Connecting(_) => Some("connecting".to_string()),
+                    match lifecycle.dial {
+                        DialState::Connecting { .. } => Some("connecting".to_string()),
                         DialState::Pairing => Some("pairing".to_string()),
-                        DialState::Backoff(_) => Some("backoff".to_string()),
+                        DialState::Backoff { .. } => Some("backoff".to_string()),
                         DialState::Idle => Some("disconnected".to_string()),
                     }
                 };
@@ -457,9 +429,10 @@ impl PeerStore {
         &self,
         runtime_peers: &[PeerRuntimeStateSnapshot],
         local_peer_id: &str,
+        settings: &ConfigSnapshot,
     ) -> Vec<PeerSnapshot> {
         let mut peer_map: HashMap<String, PeerSnapshot> = self
-            .snapshots(local_peer_id)
+            .snapshots(local_peer_id, settings)
             .into_iter()
             .map(|snapshot| (snapshot.peer_id.clone(), snapshot))
             .collect();
@@ -469,7 +442,7 @@ impl PeerStore {
                 continue;
             }
 
-            let is_paired = self.is_paired(&runtime.peer_id);
+            let is_paired = settings.is_peer_paired(&runtime.peer_id);
             let is_connected = matches!(runtime.connection_status, ConnectionStatus::Connected);
             let conn_status_str = match runtime.connection_status {
                 ConnectionStatus::Connected => Some("connected".to_string()),
@@ -587,7 +560,7 @@ fn display_rect_snapshot(bounds: DisplayBounds) -> DisplayRectSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::{ConnectedPeer, ConnectedPeerDirection};
+    use super::{ConnectedPeer, ConnectionDirection};
     use crate::core::peer_state::{ConnectionStatus, TransportReachability};
     use crate::core::platform::DisplayBounds;
     use std::net::{Ipv4Addr, SocketAddr};
@@ -625,7 +598,7 @@ mod tests {
             }),
         }];
 
-        let snapshots = store.runtime_snapshots(&runtime, "local-peer");
+        let snapshots = store.runtime_snapshots(&runtime, "local-peer", &ConfigSnapshot::default());
 
         assert_eq!(snapshots.len(), 1);
         let snapshot = &snapshots[0];
@@ -655,8 +628,8 @@ mod tests {
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: vec![DisplayBounds {
                 x: 0,
@@ -664,7 +637,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             }],
-            direction: ConnectedPeerDirection::Inbound,
+            direction: ConnectionDirection::Inbound,
             platform: None,
         });
 
@@ -679,7 +652,7 @@ mod tests {
             virtual_bounds: None,
         }];
 
-        let snapshots = store.runtime_snapshots(&runtime, "local-peer");
+        let snapshots = store.runtime_snapshots(&runtime, "local-peer", &ConfigSnapshot::default());
 
         assert_eq!(snapshots.len(), 1);
         let snapshot = &snapshots[0];
@@ -704,17 +677,17 @@ mod tests {
         store.set_connecting("peer-a");
         assert!(matches!(
             store.dial_state("peer-a"),
-            DialState::Connecting(_)
+            DialState::Connecting { .. }
         ));
 
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Outbound,
+            direction: ConnectionDirection::Outbound,
             platform: None,
         });
 
@@ -731,11 +704,11 @@ mod tests {
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Outbound,
+            direction: ConnectionDirection::Outbound,
             platform: None,
         });
         store.set_connecting("peer-a");
@@ -755,11 +728,11 @@ mod tests {
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Inbound,
+            direction: ConnectionDirection::Inbound,
             platform: None,
         });
 
@@ -780,11 +753,11 @@ mod tests {
 
         let retry_at = Instant::now() + std::time::Duration::from_secs(1);
         store.set_backoff("peer-a", retry_at);
-        assert!(matches!(store.dial_state("peer-a"), DialState::Backoff(_)));
+        assert!(matches!(store.dial_state("peer-a"), DialState::Backoff { .. }));
 
         store.expire_discovered("peer-a");
         assert!(!store.is_discovered("peer-a"));
-        assert!(matches!(store.dial_state("peer-a"), DialState::Backoff(_)));
+        assert!(matches!(store.dial_state("peer-a"), DialState::Backoff { .. }));
 
         store.set_idle("peer-a");
         assert_eq!(store.dial_state("peer-a"), DialState::Idle);
@@ -799,15 +772,15 @@ mod tests {
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Inbound,
+            direction: ConnectionDirection::Inbound,
             platform: None,
         });
 
-        assert!(store.remove_connected("peer-a").is_some());
+        assert!(store.forget_connected("peer-a").is_some());
         assert!(!store.is_connected("peer-a"));
         assert!(store.is_discovered("peer-a"));
         assert_eq!(store.dial_state("peer-a"), DialState::Idle);
@@ -822,11 +795,11 @@ mod tests {
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Inbound,
+            direction: ConnectionDirection::Inbound,
             platform: None,
         });
         assert!(store.is_discovered("peer-a"));
@@ -838,7 +811,7 @@ mod tests {
             "last known address must survive discovery expiry while connected"
         );
 
-        assert!(store.remove_connected("peer-a").is_some());
+        assert!(store.forget_connected("peer-a").is_some());
         assert!(store.is_discovered("peer-a"));
         assert_eq!(store.discovered_peer("peer-a").unwrap().primary_addr, addr);
 
@@ -857,46 +830,44 @@ mod tests {
         store.remember_connected(ConnectedPeer {
             peer_id: "peer-a".to_string(),
             name: "Alpha".to_string(),
-            addr: listen_addr,
-            conn_addr: Some(transient),
+            listen_addr,
+            connection_addr: Some(transient),
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Inbound,
+            direction: ConnectionDirection::Inbound,
             platform: None,
         });
         let discovered = store.discovered_peer("peer-a").unwrap();
         assert_eq!(discovered.primary_addr, listen_addr);
         assert_eq!(discovered.addrs, vec![listen_addr]);
         assert_eq!(
-            store.find_peer_by_addr(transient).as_deref(),
+            store.find_by_address(transient).as_deref(),
             Some("peer-a")
         );
         store.remember_discovered(discovered_peer("peer-a", advertised, "alpha.local"));
         let connected = store.connected("peer-a").unwrap();
         store.remember_connected(connected);
-        store.remove_connected("peer-a");
+        store.forget_connected("peer-a");
 
         let discovered = store.discovered_peer("peer-a").unwrap();
         assert_eq!(discovered.primary_addr, listen_addr);
         assert!(discovered.addrs.contains(&listen_addr));
         assert!(discovered.addrs.contains(&advertised));
         assert!(!discovered.addrs.contains(&transient));
-        assert!(store.find_peer_by_addr(transient).is_none());
+        assert!(store.find_by_address(transient).is_none());
     }
 
     #[test]
-    fn peer_store_is_paired_reflects_config_store_single_source_of_truth() {
-        crate::platform::shared::test_support::with_temp_home(|| {
-            let config_store = ConfigStore::default();
-            let store = PeerStore::new(config_store.clone());
+    fn snapshots_read_paired_from_the_passed_settings() {
+        let store = PeerStore::default();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, crate::core::policies::DEFAULT_PORT));
+        store.remember_discovered(discovered_peer("peer-a", addr, "alpha.local"));
 
-            assert!(!store.is_paired("peer-a"));
+        let unpaired = ConfigSnapshot::default();
+        assert!(!store.snapshots("local-peer", &unpaired)[0].paired);
 
-            let _ = config_store.pair_peer("peer-a").unwrap();
-            assert!(store.is_paired("peer-a"));
-
-            let _ = config_store.unpair_peer("peer-a").unwrap();
-            assert!(!store.is_paired("peer-a"));
-        });
+        let mut paired_settings = ConfigSnapshot::default();
+        paired_settings.pair_peer("peer-a");
+        assert!(store.snapshots("local-peer", &paired_settings)[0].paired);
     }
 }

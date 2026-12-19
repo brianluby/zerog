@@ -186,44 +186,28 @@ pub struct ConfigSnapshot {
 
 impl ConfigSnapshot {
     pub fn is_peer_paired(&self, peer_id: &str) -> bool {
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        self.paired_peers
-            .iter()
-            .any(|id| crate::core::peer_state::canonical_peer_id(id) == canonical)
+        crate::core::peer_state::peer_list_contains(&self.paired_peers, peer_id)
     }
 
     pub fn pair_peer(&mut self, peer_id: &str) {
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        if !canonical.is_empty() && !self.is_peer_paired(&canonical) {
-            self.paired_peers.push(canonical);
-        }
+        crate::core::peer_state::add_peer_to_list(&mut self.paired_peers, peer_id);
     }
 
     pub fn unpair_peer(&mut self, peer_id: &str) {
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        self.paired_peers
-            .retain(|id| crate::core::peer_state::canonical_peer_id(id) != canonical);
+        crate::core::peer_state::remove_peer_from_list(&mut self.paired_peers, peer_id);
         self.resume_peer(peer_id);
     }
 
     pub fn is_peer_paused(&self, peer_id: &str) -> bool {
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        self.manual_disconnect_peers
-            .iter()
-            .any(|id| crate::core::peer_state::canonical_peer_id(id) == canonical)
+        crate::core::peer_state::peer_list_contains(&self.manual_disconnect_peers, peer_id)
     }
 
     pub fn pause_peer(&mut self, peer_id: &str) {
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        if !canonical.is_empty() && !self.is_peer_paused(&canonical) {
-            self.manual_disconnect_peers.push(canonical);
-        }
+        crate::core::peer_state::add_peer_to_list(&mut self.manual_disconnect_peers, peer_id);
     }
 
     pub fn resume_peer(&mut self, peer_id: &str) {
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        self.manual_disconnect_peers
-            .retain(|id| crate::core::peer_state::canonical_peer_id(id) != canonical);
+        crate::core::peer_state::remove_peer_from_list(&mut self.manual_disconnect_peers, peer_id);
     }
 
     pub fn is_peer_allowed_inbound(&self, peer_id: &str) -> bool {

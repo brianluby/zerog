@@ -1,9 +1,10 @@
 use super::{ControllerEvent, RunningController, RuntimeContext};
+use super::loop_runner::PendingPairing;
 use crate::core::controller::config_state::ConfigStore;
 use crate::core::controller::events::PeerUpdate;
 use crate::core::controller::peer_connector::{PeerConnector, SharedPeerConnector};
 use crate::core::controller::peers::{
-    ConnectedPeer, ConnectedPeerDirection, DialState, PeerStore,
+    ConnectedPeer, ConnectionDirection, DialState, PeerStore,
 };
 use crate::core::controller::ConfigSnapshot;
 use crate::events::LayoutUpdateEvent;
@@ -613,11 +614,11 @@ fn outbound_commit_updates_peer_state_and_publishes_update() {
     let connected = ConnectedPeer {
         peer_id: "peer-b".to_string(),
         name: "Peer B".to_string(),
-        addr,
-        conn_addr: Some(addr),
+        listen_addr: addr,
+        connection_addr: Some(addr),
         virtual_bounds: None,
         display_rects: Vec::new(),
-        direction: ConnectedPeerDirection::Outbound,
+        direction: ConnectionDirection::Outbound,
         platform: None,
     };
 
@@ -634,6 +635,7 @@ fn outbound_commit_updates_peer_state_and_publishes_update() {
         &engine,
         &peers,
         &updates,
+        false,
     )
     .unwrap();
 
@@ -653,11 +655,11 @@ async fn session_loss_removes_peer_and_publishes_one_update() {
     peers.remember_connected(ConnectedPeer {
         peer_id: "peer-b".to_string(),
         name: "Peer B".to_string(),
-        addr,
-        conn_addr: None,
+        listen_addr: addr,
+        connection_addr: None,
         virtual_bounds: None,
         display_rects: Vec::new(),
-        direction: ConnectedPeerDirection::Inbound,
+        direction: ConnectionDirection::Inbound,
         platform: None,
     });
     let (updates, mut receiver) = broadcast::channel(1);
@@ -668,6 +670,7 @@ async fn session_loss_removes_peer_and_publishes_one_update() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "local-peer",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector: test_connector("local-peer"),
@@ -697,8 +700,8 @@ fn duplicate_tie_break_prefers_new_connection_when_directions_match() {
     assert!(RunningController::should_keep_new_connection(
         "peer-a",
         "peer-b",
-        ConnectedPeerDirection::Inbound,
-        ConnectedPeerDirection::Inbound,
+        ConnectionDirection::Inbound,
+        ConnectionDirection::Inbound,
     ));
 }
 
@@ -707,14 +710,14 @@ fn duplicate_tie_break_matches_prototype_direction_rule() {
     assert!(!RunningController::should_keep_new_connection(
         "peer-a",
         "peer-b",
-        ConnectedPeerDirection::Outbound,
-        ConnectedPeerDirection::Inbound,
+        ConnectionDirection::Outbound,
+        ConnectionDirection::Inbound,
     ));
     assert!(RunningController::should_keep_new_connection(
         "peer-b",
         "peer-a",
-        ConnectedPeerDirection::Outbound,
-        ConnectedPeerDirection::Inbound,
+        ConnectionDirection::Outbound,
+        ConnectionDirection::Inbound,
     ));
 }
 
@@ -749,6 +752,7 @@ async fn discovery_defers_dial_when_remote_is_initiator() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "peer-b",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector,
@@ -763,7 +767,7 @@ async fn discovery_defers_dial_when_remote_is_initiator() {
         true,
     );
 
-    assert!(matches!(peers.dial_state("peer-a"), DialState::Backoff(_)));
+    assert!(matches!(peers.dial_state("peer-a"), DialState::Backoff { .. }));
     assert_eq!(background_tasks.len(), 1);
     let mut published_peers = Vec::new();
     while let Ok(PeerUpdate::Discovered(snapshot)) = updates_rx.try_recv() {
@@ -794,11 +798,11 @@ fn session_disconnected_sets_dial_state_idle_without_retry() {
     peers.remember_connected(ConnectedPeer {
         peer_id: "peer-b".to_string(),
         name: "Beta".to_string(),
-        addr: SocketAddr::from(([127, 0, 0, 1], 54322)),
-        conn_addr: None,
+        listen_addr: SocketAddr::from(([127, 0, 0, 1], 54322)),
+        connection_addr: None,
         virtual_bounds: None,
         display_rects: Vec::new(),
-        direction: ConnectedPeerDirection::Inbound,
+        direction: ConnectionDirection::Inbound,
         platform: None,
     });
     let (updates, mut receiver) = broadcast::channel(1);
@@ -809,6 +813,7 @@ fn session_disconnected_sets_dial_state_idle_without_retry() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "local-peer",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector: test_connector("local-peer"),
@@ -848,11 +853,11 @@ fn session_unpaired_sets_dial_state_idle_and_removes_connected() {
     peers.remember_connected(ConnectedPeer {
         peer_id: "peer-b".to_string(),
         name: "Beta".to_string(),
-        addr: SocketAddr::from(([127, 0, 0, 1], 54322)),
-        conn_addr: None,
+        listen_addr: SocketAddr::from(([127, 0, 0, 1], 54322)),
+        connection_addr: None,
         virtual_bounds: None,
         display_rects: Vec::new(),
-        direction: ConnectedPeerDirection::Inbound,
+        direction: ConnectionDirection::Inbound,
         platform: None,
     });
     let (updates, mut receiver) = broadcast::channel(1);
@@ -863,6 +868,7 @@ fn session_unpaired_sets_dial_state_idle_and_removes_connected() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "local-peer",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector: test_connector("local-peer"),
@@ -919,6 +925,7 @@ async fn discovered_paired_peer_auto_connects() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "peer-a",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector,
@@ -935,7 +942,7 @@ async fn discovered_paired_peer_auto_connects() {
 
     assert!(matches!(
         peers.dial_state("peer-b"),
-        DialState::Connecting(_)
+        DialState::Connecting { .. }
     ));
     assert_eq!(background_tasks.len(), 1);
     let mut published_peers = Vec::new();
@@ -984,6 +991,7 @@ async fn discovered_paired_peer_does_not_auto_connect_when_paused() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "peer-a",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector,
@@ -1048,7 +1056,6 @@ impl TestHarness {
             background_tasks: JoinSet::new(),
             endpoint: Arc::clone(&endpoint),
             pending_pairings: std::collections::HashMap::new(),
-            pending_outbound_pairings: std::collections::HashMap::new(),
         };
 
         Self {
@@ -1112,7 +1119,7 @@ impl TestHarness {
     async fn connect_outbound(
         &mut self,
         peer_id: &str,
-    ) -> (Arc<crate::quic::TrackedConnection>, std::time::Instant) {
+    ) -> (Arc<crate::quic::TrackedConnection>, u64) {
         let entry = self
             .remote_endpoints
             .entry(peer_id.to_string())
@@ -1242,11 +1249,11 @@ fn outbound_pairing_request_carries_the_authentication_code() {
                     connected: ConnectedPeer {
                         peer_id: "peer-remote".to_string(),
                         name: "Remote Machine".to_string(),
-                        addr,
-                        conn_addr: Some(addr),
+                        listen_addr: addr,
+                        connection_addr: Some(addr),
                         virtual_bounds: None,
                         display_rects: Vec::new(),
-                        direction: ConnectedPeerDirection::Outbound,
+                        direction: ConnectionDirection::Outbound,
                         platform: Some("macos".to_string()),
                     },
                     certificate: certificate.clone(),
@@ -1280,7 +1287,7 @@ fn outbound_pairing_request_carries_the_authentication_code() {
             assert!(
                 harness
                     .controller_loop
-                    .pending_outbound_pairings
+                    .pending_pairings
                     .contains_key("peer-remote")
             );
         });
@@ -1413,11 +1420,11 @@ fn forget_clears_trust_and_outbound_pairing_waiter() {
                     connected: ConnectedPeer {
                         peer_id: "peer-remote".to_string(),
                         name: "Remote".to_string(),
-                        addr,
-                        conn_addr: Some(addr),
+                        listen_addr: addr,
+                        connection_addr: Some(addr),
                         virtual_bounds: None,
                         display_rects: Vec::new(),
-                        direction: ConnectedPeerDirection::Outbound,
+                        direction: ConnectionDirection::Outbound,
                         platform: None,
                     },
                     certificate: certificate.clone(),
@@ -1427,7 +1434,7 @@ fn forget_clears_trust_and_outbound_pairing_waiter() {
             );
             assert!(harness
                 .controller_loop
-                .pending_outbound_pairings
+                .pending_pairings
                 .contains_key("peer-remote"));
             let _ = harness.drain_updates();
 
@@ -1442,7 +1449,7 @@ fn forget_clears_trust_and_outbound_pairing_waiter() {
             assert!(!harness.is_cert_trusted("peer-remote"));
             assert!(!harness
                 .controller_loop
-                .pending_outbound_pairings
+                .pending_pairings
                 .contains_key("peer-remote"));
             assert_eq!(harness.peers.dial_state("peer-remote"), DialState::Idle);
             let updates = harness.drain_updates();
@@ -1488,11 +1495,11 @@ fn remote_forget_clears_trust_and_outbound_pairing_waiter() {
                     connected: ConnectedPeer {
                         peer_id: "peer-remote".to_string(),
                         name: "Remote".to_string(),
-                        addr,
-                        conn_addr: Some(addr),
+                        listen_addr: addr,
+                        connection_addr: Some(addr),
                         virtual_bounds: None,
                         display_rects: Vec::new(),
-                        direction: ConnectedPeerDirection::Outbound,
+                        direction: ConnectionDirection::Outbound,
                         platform: None,
                     },
                     certificate,
@@ -1512,7 +1519,7 @@ fn remote_forget_clears_trust_and_outbound_pairing_waiter() {
             assert!(!harness.is_cert_trusted("peer-remote"));
             assert!(!harness
                 .controller_loop
-                .pending_outbound_pairings
+                .pending_pairings
                 .contains_key("peer-remote"));
             assert_eq!(harness.peers.dial_state("peer-remote"), DialState::Idle);
         });
@@ -1682,14 +1689,14 @@ fn outbound_pairing_registers_waiter_before_reading_early_approval() {
             harness.controller_loop.handle_controller_event(event);
             let message = tokio::time::timeout(std::time::Duration::from_secs(2), inbound_rx.recv()).await.unwrap().unwrap();
             assert!(message.kind == crate::platform::shared::quic::InboundKind::Control && message.bytes == vec![42]);
-            assert!(harness.controller_loop.pending_outbound_pairings.contains_key("peer-remote"));
+            assert!(harness.controller_loop.pending_pairings.contains_key("peer-remote"));
             harness.controller_loop.handle_session_event(SessionEvent::SessionPairingApproved {
                 peer_id: "peer-remote".to_string(),
             });
 
             assert!(harness.is_connected("peer-remote"));
             assert!(harness.is_paired("peer-remote"));
-            assert!(!harness.controller_loop.pending_outbound_pairings.contains_key("peer-remote"));
+            assert!(!harness.controller_loop.pending_pairings.contains_key("peer-remote"));
             assert_eq!(harness.endpoint.cert_store().lock().unwrap().pin_check("peer-remote", remote.self_cert_der()), PinCheck::Trusted);
             server_task.await.unwrap();
         });
@@ -1724,7 +1731,7 @@ fn queued_outbound_pairing_after_cancel_does_not_resurrect_connection() {
             assert!(
                 !harness
                     .controller_loop
-                    .pending_outbound_pairings
+                    .pending_pairings
                     .contains_key("peer-remote")
             );
             assert!(!harness.is_paired("peer-remote"));
@@ -1785,12 +1792,12 @@ fn old_dial_results_cannot_change_an_attempt_started_after_cancel() {
             assert!(connection.is_closed());
             assert_eq!(
                 harness.peers.dial_state("peer-remote"),
-                DialState::Connecting(new_attempt)
+                DialState::Connecting { attempt: new_attempt }
             );
             assert!(
                 !harness
                     .controller_loop
-                    .pending_outbound_pairings
+                    .pending_pairings
                     .contains_key("peer-remote")
             );
             assert!(harness.controller_loop.background_tasks.is_empty());
@@ -1829,8 +1836,8 @@ fn inbound_connections_reconnect_using_source_ip_and_listening_port() {
             harness.respond_pairing("peer-remote", true);
 
             let connected = harness.peers.connected("peer-remote").unwrap();
-            assert_eq!(connected.addr, listen_addr);
-            assert_eq!(connected.conn_addr, Some(conn.addr()));
+            assert_eq!(connected.listen_addr, listen_addr);
+            assert_eq!(connected.connection_addr, Some(conn.addr()));
             assert_eq!(
                 harness
                     .peers
@@ -1849,7 +1856,7 @@ fn inbound_connections_reconnect_using_source_ip_and_listening_port() {
                 .await;
 
             assert_eq!(
-                harness.peers.connected("peer-remote").unwrap().addr,
+                harness.peers.connected("peer-remote").unwrap().listen_addr,
                 listen_addr
             );
             assert!(!harness.has_pending_pairing("peer-remote"));
@@ -1876,7 +1883,7 @@ fn closed_outbound_pairing_connection_clears_waiter_and_dial_state() {
             assert!(
                 !harness
                     .controller_loop
-                    .pending_outbound_pairings
+                    .pending_pairings
                     .contains_key("peer-remote")
             );
             assert!(!harness.is_connected("peer-remote"));
@@ -1901,7 +1908,7 @@ async fn delayed_retry_does_not_cross_state_boundaries() {
     let connector = test_connector("peer-local-timer");
     let mut background_tasks = JoinSet::new();
     for mode in 0..6 {
-        peers.remove_connected("peer-remote");
+        peers.forget_connected("peer-remote");
         let retry_at = std::time::Instant::now() + std::time::Duration::from_millis(5);
         peers.set_backoff("peer-remote", retry_at);
         RunningController::schedule_retry(
@@ -1920,11 +1927,11 @@ async fn delayed_retry_does_not_cross_state_boundaries() {
             4 => peers.remember_connected(ConnectedPeer {
                 peer_id: "peer-remote".to_string(),
                 name: "Remote".to_string(),
-                addr: "127.0.0.1:54321".parse().unwrap(),
-                conn_addr: None,
+                listen_addr: "127.0.0.1:54321".parse().unwrap(),
+                connection_addr: None,
                 virtual_bounds: None,
                 display_rects: Vec::new(),
-                direction: ConnectedPeerDirection::Inbound,
+                direction: ConnectionDirection::Inbound,
                 platform: None,
             }),
             5 => {}
@@ -1938,6 +1945,7 @@ async fn delayed_retry_does_not_cross_state_boundaries() {
         background_tasks.join_next().await.unwrap().unwrap();
         let mut ctx = RuntimeContext {
             local_peer_id: "peer-local-timer",
+        config_store: ConfigStore::default(),
             peers: Arc::clone(&peers),
             updates: Arc::new(updates.clone()),
             connector: Arc::clone(&connector),
@@ -1950,7 +1958,7 @@ async fn delayed_retry_does_not_cross_state_boundaries() {
         if mode == 5 {
             assert!(matches!(
                 peers.dial_state("peer-remote"),
-                DialState::Connecting(_)
+                DialState::Connecting { .. }
             ));
             assert_eq!(background_tasks.len(), 1);
             background_tasks.abort_all();
@@ -2057,7 +2065,7 @@ async fn retry_peer_on_smaller_side_still_dials() {
 
         assert!(matches!(
             harness.peers.dial_state(peer_id),
-            DialState::Connecting(_)
+            DialState::Connecting { .. }
         ));
         assert_eq!(harness.controller_loop.background_tasks.len(), 1);
         harness.controller_loop.background_tasks.abort_all();
@@ -2075,11 +2083,11 @@ fn manual_disconnect_pause_suppresses_late_loss_and_retry_events() {
         harness.peers.remember_connected(ConnectedPeer {
             peer_id: peer_id.to_string(),
             name: "Remote".to_string(),
-            addr,
-            conn_addr: None,
+            listen_addr: addr,
+            connection_addr: None,
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Inbound,
+            direction: ConnectionDirection::Inbound,
             platform: None,
         });
 
@@ -2138,6 +2146,7 @@ async fn rediscovery_while_pairing_does_not_start_duplicate_dial() {
 
     let mut ctx = RuntimeContext {
         local_peer_id: "local-peer",
+        config_store: ConfigStore::default(),
         peers: Arc::clone(&peers),
         updates: Arc::new(updates),
         connector: test_connector("local-peer"),
@@ -2176,7 +2185,10 @@ fn second_inbound_while_pairing_replaces_stale_pending() {
 
             assert!(harness.has_pending_pairing("peer-remote"));
             let pending = harness.controller_loop.pending_pairings.get("peer-remote").unwrap();
-            assert!(Arc::ptr_eq(&pending.conn, &second));
+            let PendingPairing::Inbound { conn, .. } = pending else {
+                panic!("expected an inbound pairing waiter");
+            };
+            assert!(Arc::ptr_eq(conn, &second));
             let updates = harness.drain_updates();
             assert!(updates.iter().any(|u| matches!(
                 u,
@@ -2205,11 +2217,11 @@ async fn outbound_pairing_event(harness: &mut TestHarness, peer_id: &str) -> Con
         connected: ConnectedPeer {
             peer_id: peer_id.to_string(),
             name: "Remote".to_string(),
-            addr,
-            conn_addr: Some(addr),
+            listen_addr: addr,
+            connection_addr: Some(addr),
             virtual_bounds: None,
             display_rects: Vec::new(),
-            direction: ConnectedPeerDirection::Outbound,
+            direction: ConnectionDirection::Outbound,
             platform: None,
         },
         certificate: vec![9u8; 64],
@@ -2232,7 +2244,7 @@ fn cancel_connect_clears_outbound_pairing_waiter() {
             harness.controller_loop.handle_controller_event(event);
             assert!(harness
                 .controller_loop
-                .pending_outbound_pairings
+                .pending_pairings
                 .contains_key("peer-remote"));
             let _ = harness.drain_updates();
 
@@ -2244,7 +2256,7 @@ fn cancel_connect_clears_outbound_pairing_waiter() {
 
             assert!(!harness
                 .controller_loop
-                .pending_outbound_pairings
+                .pending_pairings
                 .contains_key("peer-remote"));
             assert_eq!(harness.peers.dial_state("peer-remote"), DialState::Idle);
             assert!(!harness.is_paired("peer-remote"));
@@ -2402,7 +2414,10 @@ fn accepting_pairing_on_closed_connection_does_not_pair() {
                     .pending_pairings
                     .get("peer-remote")
                     .unwrap();
-                pending.conn.close(b"remote cancelled");
+                let PendingPairing::Inbound { conn, .. } = pending else {
+                    panic!("expected an inbound pairing waiter");
+                };
+                conn.close(b"remote cancelled");
             }
             let _ = harness.drain_updates();
 
