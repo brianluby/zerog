@@ -18,7 +18,7 @@ use crate::platform::{
 use crate::quic::TrackedConnection;
 use std::net::SocketAddr;
 
-use super::session_manager::SessionManager;
+use super::session_manager::SessionRun;
 
 pub(crate) use super::session_manager::RuntimeConfig;
 
@@ -124,14 +124,14 @@ impl PlatformEngine for PlatformEngineImpl {
 
 pub(crate) struct RuntimeEngineImpl {
     platform: PlatformEngineImpl,
-    session: Arc<SessionManager>,
+    session: Arc<SessionRun>,
     lifecycle: Mutex<()>,
 }
 
 impl RuntimeEngineImpl {
     pub(crate) fn from_bindings(_peer_edge: PeerEdge, bindings: EngineBindings) -> Self {
         let shared_display: Arc<dyn DisplayManager + Send + Sync> = bindings.display.into();
-        let session = Arc::new(SessionManager::new(
+        let session = Arc::new(SessionRun::new(
             Arc::clone(&shared_display),
             bindings.injection,
             Arc::clone(&bindings.capture_policy),
@@ -160,7 +160,7 @@ impl RuntimeEngineImpl {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn session_handle(&self) -> Arc<SessionManager> {
+    pub(crate) fn session_handle(&self) -> Arc<SessionRun> {
         Arc::clone(&self.session)
     }
 
@@ -336,7 +336,7 @@ pub(crate) fn create_engine_pair(
     bindings: EngineBindings,
 ) -> (Arc<dyn PlatformEngine>, Arc<dyn SessionEngine>) {
     let shared_display: Arc<dyn DisplayManager + Send + Sync> = bindings.display.into();
-    let session: Arc<dyn SessionEngine> = Arc::new(SessionManager::new(
+    let session: Arc<dyn SessionEngine> = Arc::new(SessionRun::new(
         Arc::clone(&shared_display),
         bindings.injection,
         Arc::clone(&bindings.capture_policy),

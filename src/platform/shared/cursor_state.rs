@@ -159,16 +159,68 @@ impl HandoffState {
     }
 }
 
-pub(crate) struct CursorState {
+/// Issues motion-session ids for handoffs: nonzero, starting at 1, wrapping
+/// (skipping 0, which the wire treats as malformed).
+pub(crate) struct MotionSessionCounter {
+    next: AtomicU64,
+}
+
+impl MotionSessionCounter {
+    pub(crate) fn new() -> Self {
+        Self {
+            next: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn issue(&self) -> u64 {
+        loop {
+            let current = self.next.load(Ordering::Relaxed);
+            let candidate = if current == u64::MAX { 1 } else { current + 1 };
+            if self
+                .next
+                .compare_exchange(current, candidate, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return current;
+            }
+        }
+    }
+
+    /// Advances past `seen` (a same-peer repeat take-control may carry a newer
+    /// session id); never regresses. Returns the next id to issue.
+    pub(crate) fn advance_to(&self, seen: u64) -> u64 {
+        loop {
+            let current = self.next.load(Ordering::Relaxed);
+            let floor = seen.saturating_add(1).max(1);
+            if current >= floor {
+                return current;
+            }
+            if self
+                .next
+                .compare_exchange(current, floor, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return floor;
+            }
+        }
+    }
+}
+
+impl Default for MotionSessionCounter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct ModePhase {
     mode: AtomicU8,
     capture_policy: Arc<AtomicU8>,
     pressed_buttons: AtomicU8,
     last_transition_us: AtomicU64,
-    last_redirect_request_us: AtomicU64,
     handoff: Mutex<HandoffState>,
 }
 
-impl CursorState {
+impl ModePhase {
     pub(crate) fn new(capture_policy: Arc<AtomicU8>) -> Self {
         capture_policy.store(
             CapturePolicy::from_transfer_mode(TransferMode::LocalControl) as u8,
@@ -179,23 +231,23 @@ impl CursorState {
             capture_policy,
             pressed_buttons: AtomicU8::new(0),
             last_transition_us: AtomicU64::new(0),
-            last_redirect_request_us: AtomicU64::new(0),
             handoff: Mutex::new(HandoffState::default()),
         }
     }
 
-    pub(crate) fn set_button_state(&self, button: u8, pressed: bool) {
+    pub(crate) fn press_button(&self, button: u8) {
         if button < 8 {
-            let mask = 1u8 << button;
-            if pressed {
-                self.pressed_buttons.fetch_or(mask, Ordering::Relaxed);
-            } else {
-                self.pressed_buttons.fetch_and(!mask, Ordering::Relaxed);
-            }
+            self.pressed_buttons.fetch_or(1u8 << button, Ordering::Relaxed);
         }
     }
 
-    pub(crate) fn has_pressed_buttons(&self) -> bool {
+    pub(crate) fn release_button(&self, button: u8) {
+        if button < 8 {
+            self.pressed_buttons.fetch_and(!(1u8 << button), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn any_button_held(&self) -> bool {
         self.pressed_buttons.load(Ordering::Relaxed) != 0
     }
 
@@ -276,22 +328,10 @@ impl CursorState {
         }
     }
 
-    /// Rate-limits redirect requests sent to the driving peer: true at most
-    /// once per `min_interval_us`.
-    pub(crate) fn try_mark_redirect_request(&self, now_us: u64, min_interval_us: u64) -> bool {
-        let last = self.last_redirect_request_us.load(Ordering::Relaxed);
-        if last != 0 && now_us.saturating_sub(last) < min_interval_us {
-            return false;
-        }
-        self.last_redirect_request_us
-            .compare_exchange(last, now_us.max(1), Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    }
-
     /// Starts handing the driven cursor on to the peer in `context`, keeping
     /// the current remote session live until that peer answers. Only valid
     /// while driving another peer.
-    pub(crate) fn begin_redirect(&self, context: HandoffContext) -> bool {
+    pub(crate) fn claim_redirecting(&self, context: HandoffContext) -> bool {
         if !self.mode().is_remote_control() {
             return false;
         }
@@ -422,7 +462,7 @@ impl CursorState {
         )
     }
 
-    pub(crate) fn begin_outbound(&self, context: HandoffContext) -> bool {
+    pub(crate) fn claim_awaiting_ack(&self, context: HandoffContext) -> bool {
         if !self.mode().owns_cursor() {
             return false;
         }
@@ -500,7 +540,7 @@ impl CursorState {
         (pending, recovery)
     }
 
-    pub(crate) fn clear_handoff(&self) {
+    pub(crate) fn clear_phase(&self) {
         let mut guard = self.handoff.lock().expect("handoff lock poisoned");
         if matches!(guard.phase, HandoffPhase::AwaitingAck { .. }) {
             guard.phase = HandoffPhase::Idle;
@@ -508,7 +548,7 @@ impl CursorState {
         }
     }
 
-    pub(crate) fn report_delayed_handoff(
+    pub(crate) fn report_delayed_ack(
         &self,
         now_us: u64,
         timeout_us: u64,
@@ -568,7 +608,7 @@ impl CursorState {
         }
     }
 
-    pub(crate) fn begin_inbound(
+    pub(crate) fn claim_receiving(
         &self,
         peer_id: &str,
         peer: SocketAddr,
@@ -707,7 +747,7 @@ impl CursorState {
         Ok(())
     }
 
-    pub(crate) fn transition_to_remote_control(
+    pub(crate) fn enter_remote(
         &self,
         injection: &dyn EventInjection,
     ) -> Result<()> {
@@ -720,7 +760,7 @@ impl CursorState {
         result
     }
 
-    pub(crate) fn transition_to_local_control(
+    pub(crate) fn restore_local(
         &self,
         injection: &dyn EventInjection,
         initial_pos: Option<(i32, i32)>,
@@ -946,7 +986,7 @@ mod tests {
     #[test]
     fn new_mirrors_local_control_to_shared() {
         let shared = Arc::new(AtomicU8::new(255));
-        let cursor = CursorState::new(Arc::clone(&shared));
+        let cursor = ModePhase::new(Arc::clone(&shared));
         assert_eq!(cursor.mode(), TransferMode::LocalControl);
         assert_eq!(
             shared.load(Ordering::Relaxed),
@@ -957,10 +997,10 @@ mod tests {
     #[test]
     fn transition_to_remote_hides_and_locks() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(Arc::clone(&shared));
+        let cursor = ModePhase::new(Arc::clone(&shared));
         let injection = MockInjection::default();
         cursor
-            .transition_to_remote_control(&injection)
+            .enter_remote(&injection)
             .expect("remote transition should succeed");
         assert_eq!(cursor.mode(), TransferMode::RemoteControl);
         assert_eq!(
@@ -974,13 +1014,13 @@ mod tests {
     #[test]
     fn transition_to_local_releases_warps_and_restores() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(Arc::clone(&shared));
+        let cursor = ModePhase::new(Arc::clone(&shared));
         let injection = MockInjection::default();
         cursor
-            .transition_to_remote_control(&injection)
+            .enter_remote(&injection)
             .expect("remote transition should succeed");
         cursor
-            .transition_to_local_control(&injection, Some((90, 45)))
+            .restore_local(&injection, Some((90, 45)))
             .expect("local transition should succeed");
         assert_eq!(cursor.mode(), TransferMode::LocalControl);
         assert_eq!(
@@ -1010,32 +1050,32 @@ mod tests {
     #[test]
     fn button_tracking_sets_and_clears_state() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
+        let cursor = ModePhase::new(shared);
 
-        assert!(!cursor.has_pressed_buttons());
-        cursor.set_button_state(0, true);
-        assert!(cursor.has_pressed_buttons());
-        cursor.set_button_state(1, true);
-        assert!(cursor.has_pressed_buttons());
+        assert!(!cursor.any_button_held());
+        cursor.press_button(0);
+        assert!(cursor.any_button_held());
+        cursor.press_button(1);
+        assert!(cursor.any_button_held());
 
-        cursor.set_button_state(0, false);
-        assert!(cursor.has_pressed_buttons());
-        cursor.set_button_state(1, false);
-        assert!(!cursor.has_pressed_buttons());
+        cursor.release_button(0);
+        assert!(cursor.any_button_held());
+        cursor.release_button(1);
+        assert!(!cursor.any_button_held());
 
-        cursor.set_button_state(2, true);
-        assert!(cursor.has_pressed_buttons());
+        cursor.press_button(2);
+        assert!(cursor.any_button_held());
         cursor.recover();
-        assert!(!cursor.has_pressed_buttons());
+        assert!(!cursor.any_button_held());
     }
 
     #[test]
     fn outbound_handoff_has_an_explicit_pending_phase() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
+        let cursor = ModePhase::new(shared);
         let handoff = sample_handoff(3, 8);
 
-        assert!(cursor.begin_outbound(handoff.clone()));
+        assert!(cursor.claim_awaiting_ack(handoff.clone()));
         assert_eq!(cursor.phase_name(), "AwaitingAck");
         assert_eq!(cursor.pending_handoff(), Some(handoff));
     }
@@ -1043,8 +1083,8 @@ mod tests {
     #[test]
     fn rejected_or_stale_ack_never_leaves_remote_control_pending() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
+        let cursor = ModePhase::new(shared);
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
 
         assert_eq!(
             cursor.resolve_outbound(Some("peer-b"), peer(), 2, true).0,
@@ -1060,8 +1100,8 @@ mod tests {
     #[test]
     fn accepted_ack_enters_remote_session() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
+        let cursor = ModePhase::new(shared);
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
 
         let (ack, context) = cursor.resolve_outbound(Some("peer-b"), peer(), 3, true);
         assert_eq!(ack, HandoffAck::Accepted);
@@ -1075,12 +1115,12 @@ mod tests {
     #[test]
     fn inbound_session_keeps_local_ownership_and_blocks_competing_handoffs() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
+        let cursor = ModePhase::new(shared);
         let competing_peer: SocketAddr = "127.0.0.1:5001".parse().unwrap();
 
-        assert!(cursor.begin_inbound("peer-b", peer(), 8));
-        assert!(cursor.begin_inbound("peer-b", peer(), 9));
-        assert!(!cursor.begin_inbound("peer-c", competing_peer, 10));
+        assert!(cursor.claim_receiving("peer-b", peer(), 8));
+        assert!(cursor.claim_receiving("peer-b", peer(), 9));
+        assert!(!cursor.claim_receiving("peer-c", competing_peer, 10));
         assert_eq!(cursor.mode(), TransferMode::LocalControl);
         assert_eq!(cursor.phase_name(), "ReceivingSession");
     }
@@ -1088,8 +1128,8 @@ mod tests {
     #[test]
     fn recovery_returns_to_idle_local_control_from_any_phase() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
+        let cursor = ModePhase::new(shared);
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
         cursor.recover();
 
         assert_eq!(cursor.mode(), TransferMode::LocalControl);
@@ -1099,36 +1139,36 @@ mod tests {
     #[test]
     fn return_handoff_can_follow_an_inbound_session() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
+        let cursor = ModePhase::new(shared);
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
         assert_eq!(
             cursor.resolve_outbound(Some("peer-b"), peer(), 3, true).0,
             HandoffAck::Accepted
         );
-        assert!(cursor.begin_inbound("peer-b", peer(), 9));
+        assert!(cursor.claim_receiving("peer-b", peer(), 9));
         assert_eq!(cursor.mode(), TransferMode::LocalControl);
-        assert!(cursor.begin_outbound(sample_handoff(4, 10)));
+        assert!(cursor.claim_awaiting_ack(sample_handoff(4, 10)));
     }
 
     #[test]
     fn third_peer_cannot_take_the_cursor_while_driving_another_peer() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
+        let cursor = ModePhase::new(shared);
         let third_peer: SocketAddr = "127.0.0.1:5001".parse().unwrap();
 
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
-        assert!(!cursor.begin_inbound("peer-c", third_peer, 9));
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
+        assert!(!cursor.claim_receiving("peer-c", third_peer, 9));
         assert_eq!(cursor.phase_name(), "AwaitingAck");
 
         assert_eq!(
             cursor.resolve_outbound(Some("peer-b"), peer(), 3, true).0,
             HandoffAck::Accepted
         );
-        assert!(!cursor.begin_inbound("peer-c", third_peer, 10));
+        assert!(!cursor.claim_receiving("peer-c", third_peer, 10));
         assert_eq!(cursor.phase_name(), "RemoteSession");
 
         // The driven peer can still hand the cursor back.
-        assert!(cursor.begin_inbound("peer-b", peer(), 11));
+        assert!(cursor.claim_receiving("peer-b", peer(), 11));
         assert_eq!(cursor.phase_name(), "ReceivingSession");
     }
 
@@ -1150,28 +1190,28 @@ mod tests {
     }
 
     /// Driving peer-b in RemoteControl with a redirect to peer-c pending.
-    fn redirecting_cursor() -> CursorState {
-        let cursor = CursorState::new(Arc::new(AtomicU8::new(TransferMode::LocalControl as u8)));
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
+    fn redirecting_cursor() -> ModePhase {
+        let cursor = ModePhase::new(Arc::new(AtomicU8::new(TransferMode::LocalControl as u8)));
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
         cursor
-            .transition_to_remote_control(&MockInjection::default())
+            .enter_remote(&MockInjection::default())
             .unwrap();
         assert_eq!(
             cursor.resolve_outbound(Some("peer-b"), peer(), 3, true).0,
             HandoffAck::Accepted
         );
-        assert!(cursor.begin_redirect(redirect_to_third_peer(7, 1_000)));
+        assert!(cursor.claim_redirecting(redirect_to_third_peer(7, 1_000)));
         assert_eq!(cursor.phase_name(), "Redirecting");
         cursor
     }
 
     #[test]
     fn redirect_requires_driving_a_remote_session() {
-        let cursor = CursorState::new(Arc::new(AtomicU8::new(TransferMode::LocalControl as u8)));
-        assert!(!cursor.begin_redirect(redirect_to_third_peer(7, 1_000)));
+        let cursor = ModePhase::new(Arc::new(AtomicU8::new(TransferMode::LocalControl as u8)));
+        assert!(!cursor.claim_redirecting(redirect_to_third_peer(7, 1_000)));
 
-        assert!(cursor.begin_inbound("peer-b", peer(), 9));
-        assert!(!cursor.begin_redirect(redirect_to_third_peer(7, 1_000)));
+        assert!(cursor.claim_receiving("peer-b", peer(), 9));
+        assert!(!cursor.claim_redirecting(redirect_to_third_peer(7, 1_000)));
         assert_eq!(cursor.phase_name(), "ReceivingSession");
     }
 
@@ -1246,11 +1286,11 @@ mod tests {
         let injection = MockInjection::default();
 
         // The driven peer hands the cursor back before the redirect resolves.
-        assert!(cursor.begin_inbound("peer-b", peer(), 9));
+        assert!(cursor.claim_receiving("peer-b", peer(), 9));
         cursor
-            .transition_to_local_control(&injection, Some((0, 500)))
+            .restore_local(&injection, Some((0, 500)))
             .unwrap();
-        assert!(cursor.begin_inbound("peer-b", peer(), 9));
+        assert!(cursor.claim_receiving("peer-b", peer(), 9));
 
         assert_eq!(cursor.expire_redirect(u64::MAX, 1_000), None);
         assert_eq!(cursor.mode(), TransferMode::LocalControl);
@@ -1273,39 +1313,42 @@ mod tests {
         let cursor = redirecting_cursor();
         let other: SocketAddr = "127.0.0.1:5003".parse().unwrap();
 
-        assert!(!cursor.begin_inbound("peer-d", other, 30));
-        assert!(!cursor.begin_inbound("peer-c", third_peer(), 31));
+        assert!(!cursor.claim_receiving("peer-d", other, 30));
+        assert!(!cursor.claim_receiving("peer-c", third_peer(), 31));
         assert_eq!(cursor.phase_name(), "Redirecting");
     }
 
     #[test]
-    fn redirect_requests_are_rate_limited() {
-        let cursor = CursorState::new(Arc::new(AtomicU8::new(TransferMode::LocalControl as u8)));
+    fn motion_session_counter_issues_nonzero_ids_from_one() {
+        let counter = MotionSessionCounter::new();
 
-        assert!(cursor.try_mark_redirect_request(1_000, 500));
-        assert!(!cursor.try_mark_redirect_request(1_400, 500));
-        assert!(cursor.try_mark_redirect_request(1_500, 500));
+        assert_eq!(counter.issue(), 1);
+        assert_eq!(counter.issue(), 2);
+        assert_eq!(counter.advance_to(10), 11);
+        assert_eq!(counter.advance_to(5), 11);
+        assert_eq!(counter.issue(), 11);
+        assert_eq!(counter.issue(), 12);
     }
 
     #[test]
     fn inbound_handoff_accepted_during_awaiting_ack() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
-        assert!(cursor.begin_outbound(sample_handoff(3, 8)));
+        let cursor = ModePhase::new(shared);
+        assert!(cursor.claim_awaiting_ack(sample_handoff(3, 8)));
         assert_eq!(cursor.phase_name(), "AwaitingAck");
 
-        assert!(cursor.begin_inbound("peer-b", peer(), 9));
+        assert!(cursor.claim_receiving("peer-b", peer(), 9));
         assert_eq!(cursor.phase_name(), "ReceivingSession");
     }
 
     #[test]
     fn last_edge_position_preserved_across_recovery() {
         let shared = Arc::new(AtomicU8::new(TransferMode::LocalControl as u8));
-        let cursor = CursorState::new(shared);
+        let cursor = ModePhase::new(shared);
         let injection = MockInjection::default();
 
         cursor
-            .transition_to_local_control(&injection, Some((100, 200)))
+            .restore_local(&injection, Some((100, 200)))
             .unwrap();
         assert_eq!(cursor.last_edge_position(), Some((100, 200)));
 

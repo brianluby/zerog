@@ -1,12 +1,61 @@
-//! Timeout checking utilities for runtime worker threads.
+﻿//! Timeout checking utilities for runtime worker threads.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::warn;
 
-use super::super::super::topology::recovery_point;
-use super::{MovementSmoother, Endpoint, ThreadContext};
+use std::net::SocketAddr;
+
+use crate::platform::shared::cursor_state::ModePhase;
+use crate::platform::shared::transition::DisplayExtent;
+use super::{Endpoint, MovementSmoother, ThreadContext};
+
+/// Chooses the cursor recovery point and decides whether losing one peer
+/// should trigger recovery at all (Â§B6 chain): pending handoff source â†’
+/// saved runtime position â†’ last edge position â†’ topology centre â†’ none.
+pub(crate) struct RecoveryChoice<'a> {
+    mode_phase: &'a ModePhase,
+    extent: &'a DisplayExtent,
+}
+
+impl<'a> RecoveryChoice<'a> {
+    pub(crate) fn new(mode_phase: &'a ModePhase, extent: &'a DisplayExtent) -> Self {
+        Self { mode_phase, extent }
+    }
+
+    pub(crate) fn guard_passes(
+        &self,
+        active_target: Option<SocketAddr>,
+        active_peer_id: Option<&str>,
+        lost_peer_id: Option<&str>,
+        lost_addr: SocketAddr,
+    ) -> bool {
+        let was_active = active_target == Some(lost_addr)
+            || lost_peer_id.is_some() && active_peer_id == lost_peer_id;
+        let had_session = self.mode_phase.is_session_peer(lost_peer_id, lost_addr);
+        let remote_without_target =
+            self.mode_phase.mode().is_remote_control() && active_target.is_none();
+        was_active || had_session || remote_without_target
+    }
+
+    pub(crate) fn recovery_point(
+        &self,
+        pending_source: Option<(i32, i32)>,
+        saved: Option<(i32, i32)>,
+    ) -> (Option<(i32, i32)>, &'static str) {
+        if let Some(position) = pending_source {
+            return (Some(position), "handoff_source");
+        }
+        if let Some(position) = saved {
+            return (Some(position), "runtime_source");
+        }
+        if let Some(position) = self.mode_phase.last_edge_position() {
+            return (Some(position), "last_edge");
+        }
+        (Some(self.extent.centre_at_origin()), "topology_center")
+    }
+}
 
 pub(crate) const PEER_TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const HANDOFF_ACK_WARN_US: u64 = 500_000;
@@ -20,12 +69,12 @@ pub(crate) fn run_timeout_check(
     let now_us = ctx.network.mono_us();
 
     let delayed_handoff = ctx
-        .cursor
-        .report_delayed_handoff(now_us, HANDOFF_ACK_WARN_US);
+        .mode_phase
+        .report_delayed_ack(now_us, HANDOFF_ACK_WARN_US);
 
     if let Some(addr) = delayed_handoff {
         warn!(
-            domain = "runtime.transition",
+            domain = "runtime.extent",
             transition_key = "handoff_ack_delayed",
             handoff_id = addr.motion_session_id,
             phase = "AwaitingAck",
@@ -43,9 +92,9 @@ pub(crate) fn run_timeout_check(
 
     // A redirect only ever moves the cursor between remote peers, so giving up
     // on one resumes driving the current peer instead of unlocking locally.
-    if let Some(expired) = ctx.cursor.expire_redirect(now_us, HANDOFF_TIMEOUT_US) {
+    if let Some(expired) = ctx.mode_phase.expire_redirect(now_us, HANDOFF_TIMEOUT_US) {
         warn!(
-            domain = "runtime.transition",
+            domain = "runtime.extent",
             transition_key = "redirect_timeout",
             handoff_id = expired.motion_session_id,
             peer_id = %expired.peer_id,
@@ -54,10 +103,10 @@ pub(crate) fn run_timeout_check(
         );
     }
 
-    if let Some(pending) = ctx.cursor.pending_handoff() {
+    if let Some(pending) = ctx.mode_phase.pending_handoff() {
         if now_us.saturating_sub(pending.started_us) >= HANDOFF_TIMEOUT_US {
             warn!(
-                domain = "runtime.transition",
+                domain = "runtime.extent",
                 transition_key = "handoff_timeout",
                 handoff_id = pending.motion_session_id,
                 peer_id = %pending.peer_id,
@@ -114,7 +163,7 @@ pub(crate) fn run_timeout_check(
         }
     }
 
-    if ctx.cursor.mode().is_remote_control() {
+    if ctx.mode_phase.mode().is_remote_control() {
         let active_target = ctx.network.active_target();
         let target_live = active_target.is_some_and(|addr| {
             let ref_us = ctx.network.timeout_reference_us(addr);
@@ -145,10 +194,8 @@ pub(crate) fn recover_from_peer_loss(
 
     let active_target = ctx.network.active_target();
     let active_peer_id = active_target.and_then(|target| ctx.network.peer_id_for_addr(target));
-    let was_active =
-        active_target == Some(addr) || peer_id.is_some() && active_peer_id.as_deref() == peer_id;
-    let had_session = ctx.cursor.is_session_peer(peer_id, addr);
-    let was_remote = ctx.cursor.mode().is_remote_control();
+    let choice = RecoveryChoice::new(&ctx.mode_phase, &ctx.extent);
+    let was_remote = ctx.mode_phase.mode().is_remote_control();
     warn!(
         domain = "runtime.connection",
         transition_key = "peer_lost",
@@ -162,43 +209,32 @@ pub(crate) fn recover_from_peer_loss(
     // While driving one peer, losing an unrelated one (a third machine) must
     // not pull the cursor back; only a remote mode without a target is
     // recovered on any loss.
-    let remote_without_target = was_remote && active_target.is_none();
-    if !was_active && !had_session && !remote_without_target {
+    if !choice.guard_passes(
+        active_target,
+        active_peer_id.as_deref(),
+        peer_id,
+        addr,
+    ) {
         return;
     }
 
     let (pending_handoff, runtime_recovery) =
-        ctx.cursor.take_pending_handoff_for_peer(peer_id, addr);
+        ctx.mode_phase.take_pending_handoff_for_peer(peer_id, addr);
     ctx.network.stop_outbound_input();
-    ctx.cursor.clear_pressed_buttons();
-    ctx.edge_dwell
-        .lock()
-        .expect("edge_dwell lock poisoned")
-        .forget();
+    ctx.mode_phase.clear_pressed_buttons();
+    ctx.crossing.forget();
     let (recovery, recovery_source) = if was_remote {
-        pending_handoff
-            .as_ref()
-            .map(|handoff| handoff.source_position)
-            .map(|position| (Some(position), "handoff_source"))
-            .or_else(|| runtime_recovery.map(|position| (Some(position), "runtime_source")))
-            .or_else(|| {
-                ctx.cursor
-                    .last_edge_position()
-                    .map(|position| (Some(position), "last_edge"))
-            })
-            .or_else(|| match ctx.transition.topology_snapshot() {
-                Ok(topology) => Some((Some(recovery_point(&topology)), "topology_center")),
-                Err(err) => {
-                    tracing::debug!(error = %err, "failed to read topology for recovery warp");
-                    Some((None, "none"))
-                }
-            })
-            .unwrap_or((None, "none"))
+        choice.recovery_point(
+            pending_handoff
+                .as_ref()
+                .map(|handoff| handoff.source_position),
+            runtime_recovery,
+        )
     } else {
         (None, "already_local")
     };
     tracing::info!(
-        domain = "runtime.transition",
+        domain = "runtime.extent",
         transition_key = "handoff_recovery",
         handoff_id = pending_handoff
             .as_ref()
@@ -209,7 +245,7 @@ pub(crate) fn recover_from_peer_loss(
         "restoring local cursor after peer loss"
     );
     let _ = ctx
-        .cursor
-        .transition_to_local_control(&*ctx.injection, recovery);
-    ctx.cursor.record_transition(ctx.network.mono_us());
+        .mode_phase
+        .restore_local(&*ctx.injection, recovery);
+    ctx.mode_phase.record_transition(ctx.network.mono_us());
 }

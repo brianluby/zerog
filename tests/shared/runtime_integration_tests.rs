@@ -657,8 +657,8 @@ fn partial_overlap_layout_handoff_warps_within_contact_span() -> Result<()> {
             .find(|contact| contact.peer_id == pair.a.peer_id)
             .expect("peer B should resolve a runtime contact for peer A");
 
-        assert!(a_contact.local.start_bp > 0 || a_contact.local.end_bp < 10_000);
-        assert!(b_contact.local.start_bp > 0 || b_contact.local.end_bp < 10_000);
+        assert!(a_contact.here_span.start_bp > 0 || a_contact.here_span.end_bp < 10_000);
+        assert!(b_contact.here_span.start_bp > 0 || b_contact.here_span.end_bp < 10_000);
 
         Ok(())
     })

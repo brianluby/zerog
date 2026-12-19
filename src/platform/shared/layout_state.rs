@@ -71,6 +71,9 @@ impl LayoutState {
     }
 }
 
+/// Session-runtime name for the layout contact store (single state owner).
+pub(crate) type ContactBook = LayoutState;
+
 /// Pairs each derived contact (placed or fallback, built by
 /// `ContactList::build`) with its peer's current address; contacts for
 /// peers with no known address are dropped.

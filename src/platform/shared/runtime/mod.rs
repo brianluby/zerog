@@ -1,7 +1,7 @@
-//! Thread lifecycle management for runtime worker threads.
+﻿//! Thread lifecycle management for runtime worker threads.
 //!
-//! This module provides the `Runtime` struct which encapsulates all worker thread
-//! spawning and joining. The `GenericPlatformEngine` delegates to `Runtime` for
+//! This module provides the `InputTurn` struct which encapsulates all worker thread
+//! spawning and joining. The session host delegates to `InputTurn` for
 //! thread management while retaining ownership of the threads.
 
 pub(crate) mod cursor_runtime;
@@ -30,10 +30,10 @@ use std::thread::JoinHandle;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
-use super::cursor_state::CursorState;
-use super::edge_detector::EdgeDwell;
-use super::layout_state::LayoutState;
-use super::transition::TransitionState;
+use super::cursor_state::ModePhase;
+use super::layout_state::ContactBook;
+use edge_transitions::CrossingGate;
+use super::transition::DisplayExtent;
 use crate::events::LayoutUpdateEvent;
 use crate::logging::{LogRateLimiter, RateLimitDecision, RateLimitPolicy, RollupLevel};
 use crate::platform::CapturedInputEvent;
@@ -44,15 +44,15 @@ pub(crate) const WARN_RATE_LIMIT_POLICY: RateLimitPolicy =
 
 pub(crate) struct RuntimeDependencies {
     pub(crate) network: Arc<PeerTraffic>,
-    pub(crate) cursor: Arc<CursorState>,
-    pub(crate) transition: Arc<TransitionState>,
-    pub(crate) layout: Arc<LayoutState>,
+    pub(crate) mode_phase: Arc<ModePhase>,
+    pub(crate) extent: Arc<DisplayExtent>,
+    pub(crate) contacts: Arc<ContactBook>,
     pub(crate) injection: Arc<dyn EventInjection>,
     pub(crate) local_identity: Option<PeerRefSnapshot>,
     pub(crate) layout_updates: mpsc::Sender<LayoutUpdateEvent>,
     pub(crate) clipboard_sync: Option<Arc<ClipboardSync>>,
     pub(crate) transfer_sync: Option<Arc<crate::core::transfer::TransferSync>>,
-    pub(crate) edge_dwell: Mutex<EdgeDwell>,
+    pub(crate) crossing: CrossingGate,
 }
 
 pub(crate) struct ThreadContext {
@@ -100,11 +100,11 @@ pub(crate) fn emit_rate_limit_rollup(
     }
 }
 
-pub(crate) struct Runtime {
+pub(crate) struct InputTurn {
     thread_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
-impl Runtime {
+impl InputTurn {
     pub(crate) fn new() -> Self {
         Self {
             thread_handles: Mutex::new(Vec::new()),
@@ -121,9 +121,9 @@ impl Runtime {
         local_identity: Option<PeerRefSnapshot>,
         running: Arc<AtomicBool>,
         network: Arc<PeerTraffic>,
-        cursor: Arc<CursorState>,
-        transition: Arc<TransitionState>,
-        layout: Arc<LayoutState>,
+        mode_phase: Arc<ModePhase>,
+        extent: Arc<DisplayExtent>,
+        contacts: Arc<ContactBook>,
         layout_updates: mpsc::Sender<LayoutUpdateEvent>,
         cadence_us: u64,
         clipboard_sync: Option<Arc<ClipboardSync>>,
@@ -134,15 +134,15 @@ impl Runtime {
         {
             let dependencies = RuntimeDependencies {
                 network: Arc::clone(&network),
-                cursor: Arc::clone(&cursor),
-                transition: Arc::clone(&transition),
-                layout: Arc::clone(&layout),
+                mode_phase: Arc::clone(&mode_phase),
+                extent: Arc::clone(&extent),
+                contacts: Arc::clone(&contacts),
                 injection: Arc::clone(&injection),
                 local_identity: local_identity.clone(),
                 layout_updates: layout_updates.clone(),
                 clipboard_sync,
                 transfer_sync,
-                edge_dwell: Mutex::new(EdgeDwell::new()),
+                crossing: CrossingGate::new(Arc::clone(&mode_phase)),
             };
             let ctx = ThreadContext {
                 dependencies,
@@ -159,7 +159,7 @@ impl Runtime {
                 Ok(handle) => handle,
                 Err(error) => {
                     running.store(false, Ordering::SeqCst);
-                    let _ = join_runtime_threads(handles);
+                    let _ = join_input_turn(handles);
                     return Err(error).context("failed to spawn input loop thread");
                 }
             };
@@ -180,55 +180,15 @@ impl Runtime {
     }
 }
 
-impl Default for Runtime {
+impl Default for InputTurn {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Spawn runtime worker threads.
-///
-/// This is a convenience wrapper around `Runtime::spawn`. The returned handles
-/// can be joined using `join_runtime_threads`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_runtime_threads(
-    platform: &str,
-    create_thread_display: &(dyn Fn() -> Box<dyn DisplayManager + Send> + Send + Sync),
-    injection: Arc<dyn EventInjection>,
-    event_rx: mpsc::Receiver<CapturedInputEvent>,
-    local_identity: Option<PeerRefSnapshot>,
-    running: Arc<AtomicBool>,
-    network: Arc<PeerTraffic>,
-    cursor: Arc<CursorState>,
-    transition: Arc<TransitionState>,
-    layout: Arc<LayoutState>,
-    layout_updates: mpsc::Sender<LayoutUpdateEvent>,
-    cadence_us: u64,
-    clipboard_sync: Option<Arc<ClipboardSync>>,
-    transfer_sync: Option<Arc<crate::core::transfer::TransferSync>>,
-) -> Result<Vec<JoinHandle<()>>> {
-    let runtime = Runtime::new();
-    runtime.spawn(
-        platform,
-        create_thread_display,
-        injection,
-        event_rx,
-        local_identity,
-        running,
-        network,
-        cursor,
-        transition,
-        layout,
-        layout_updates,
-        cadence_us,
-        clipboard_sync,
-        transfer_sync,
-    )?;
-    Ok(runtime.into_handles())
-}
 
 /// Join runtime worker threads.
-pub(crate) fn join_runtime_threads(handles: Vec<JoinHandle<()>>) -> Result<()> {
+pub(crate) fn join_input_turn(handles: Vec<JoinHandle<()>>) -> Result<()> {
     for handle in handles {
         handle
             .join()
@@ -239,11 +199,11 @@ pub(crate) fn join_runtime_threads(handles: Vec<JoinHandle<()>>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Runtime;
+    use super::InputTurn;
 
     #[test]
     fn runtime_default_construction() {
-        let runtime = Runtime::default();
+        let runtime = InputTurn::default();
         let handles = runtime.thread_handles.lock().unwrap();
         assert!(handles.is_empty());
     }

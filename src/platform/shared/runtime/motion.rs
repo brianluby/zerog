@@ -1,6 +1,54 @@
 use crate::events::{Event, MotionCheckpoint};
 use crate::platform::DisplayBounds;
 
+use super::smoother::MovementSmoother;
+
+/// All motion state for one session, owned by the input loop: the outbound
+/// accumulator (with return-motion checkpoint totals) and the receiving
+/// smoother. One owner so handoff tails and receiving sessions cannot drift
+/// apart across separate loop fields.
+pub(crate) struct SessionMotion {
+    pub(crate) outbound: OutboundMotion,
+    pub(crate) smoother: MovementSmoother,
+}
+
+impl SessionMotion {
+    pub(crate) fn new() -> Self {
+        Self {
+            outbound: OutboundMotion::default(),
+            smoother: MovementSmoother::new(),
+        }
+    }
+
+    pub(crate) fn fold_local(&mut self, session_id: u64, dx: f64, dy: f64) -> MotionFrame {
+        self.outbound.record(session_id, dx, dy)
+    }
+
+    /// Motion accumulated after `checkpoint`, clamped to i32; resets the
+    /// outbound accumulator (the pre-handoff tail is consumed exactly once).
+    pub(crate) fn tail_since(&mut self, checkpoint: Option<MotionCheckpoint>) -> (i32, i32) {
+        self.outbound.take_tail(checkpoint)
+    }
+
+    pub(crate) fn matches_receiving(&self, sender_id: u64, session_id: u64) -> bool {
+        self.smoother.matches_motion_session(sender_id, session_id)
+    }
+
+    pub(crate) fn outbound_session(&self) -> Option<u64> {
+        self.outbound.session_id()
+    }
+
+    pub(crate) fn reset_accumulators(&mut self) {
+        self.outbound.reset();
+    }
+}
+
+impl Default for SessionMotion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 const PENDING_MOTION_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,7 +403,7 @@ fn sequence_is_newer(candidate: u32, previous: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutboundMotion, RemoteMotionTracker};
+    use super::{OutboundMotion, RemoteMotionTracker, SessionMotion};
     use crate::events::MotionCheckpoint;
 
     #[test]
@@ -368,6 +416,25 @@ mod tests {
 
         assert_eq!((frame.total_dx, frame.total_dy), (8, 9));
         assert_eq!(motion.session_id(), Some(2));
+    }
+
+    #[test]
+    fn session_motion_fold_and_tail_agree() {
+        let mut motion = SessionMotion::new();
+
+        assert_eq!(motion.outbound_session(), None);
+        motion.fold_local(3, 10.0, 4.0);
+        assert_eq!(motion.outbound_session(), Some(3));
+        motion.fold_local(3, 5.0, -4.0);
+
+        let tail = motion.tail_since(Some(MotionCheckpoint {
+            session_id: 3,
+            total_dx: 10,
+            total_dy: 4,
+        }));
+        assert_eq!(tail, (5, -4));
+        assert_eq!(motion.outbound_session(), None);
+        assert!(!motion.matches_receiving(9, 3));
     }
 
     #[test]

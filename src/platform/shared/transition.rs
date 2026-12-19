@@ -10,17 +10,17 @@ use tracing::debug;
 
 use crate::platform::DisplayManager;
 pub(crate) use super::runtime::cursor_runtime::HandoffContext;
-use super::topology::DisplayTopology;
+use super::topology::{DisplayTopology, clamp_to_display_union, recovery_point};
 
 /// Interval for refreshing display topology.
 const DISPLAY_TOPOLOGY_REFRESH_US: u64 = 250_000;
 
-pub(crate) struct TransitionState {
+pub(crate) struct DisplayExtent {
     last_topology_refresh_us: AtomicU64,
     topology: Mutex<DisplayTopology>,
 }
 
-impl TransitionState {
+impl DisplayExtent {
     pub(crate) fn new(display: &dyn DisplayManager) -> Result<Self> {
         Ok(Self {
             last_topology_refresh_us: AtomicU64::new(0),
@@ -34,6 +34,18 @@ impl TransitionState {
             .lock()
             .expect("topology lock poisoned")
             .clone())
+    }
+
+    pub(crate) fn clamp_to_union(&self, point: (i32, i32)) -> (i32, i32) {
+        let topology = self.topology_snapshot().expect("topology snapshot");
+        clamp_to_display_union(point.0, point.1, &topology)
+    }
+
+    /// Centre of the display containing (0,0), else the first display, else
+    /// the virtual-bounds centre (the recovery-point fallback).
+    pub(crate) fn centre_at_origin(&self) -> (i32, i32) {
+        let topology = self.topology_snapshot().expect("topology snapshot");
+        recovery_point(&topology)
     }
 
     pub(crate) fn refresh_topology_if_due(

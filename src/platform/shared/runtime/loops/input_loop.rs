@@ -1,4 +1,4 @@
-//! Combined input loop handling local capture and network receive.
+﻿//! Combined input loop handling local capture and network receive.
 //!
 //! This module consolidates the former local_event_loop and receive_loop into
 //! a single async loop using tokio::select! for simpler coordination.
@@ -18,7 +18,8 @@ use super::super::network::PeerTraffic;
 use super::super::network::QueuedControl;
 use super::{
     emit_rate_limit_rollup, input_activity_state, recover_from_peer_loss, run_timeout_check,
-    runtime_warning_limiter, Event, MovementSmoother, OutboundMotion, PendingMessage, Endpoint,
+    runtime_warning_limiter, Event, MovementSmoother, PendingMessage, Endpoint,
+    SessionMotion,
     ThreadContext, HEARTBEAT_INTERVAL, PEER_TIMEOUT, PEER_TIMEOUT_CHECK_INTERVAL,
     WARN_RATE_LIMIT_POLICY,
 };
@@ -27,7 +28,7 @@ use crate::core::handshake::{HandshakePeer, HandshakeResponder};
 use crate::core::platform::{scale_wheel_for_target, translate_hid_for_target_platform, PlatformFamily};
 use crate::platform::shared::quic::TrackedConnection;
 use crate::platform::shared::quic::write_control_stream;
-use crate::platform::shared::transition::TransitionState;
+use crate::platform::shared::transition::DisplayExtent;
 use crate::platform::{CapturedInputEvent, TransferMode};
 
 const HOUSEKEEPING_INTERVAL: Duration = HEARTBEAT_INTERVAL;
@@ -76,7 +77,7 @@ fn spawn_accept_loop(endpoint: &Arc<Endpoint>, running: &Arc<AtomicBool>, ctx: &
     let endpoint = Arc::clone(endpoint);
     let running = Arc::clone(running);
     let network = Arc::clone(&ctx.network);
-    let transition = Arc::clone(&ctx.transition);
+    let transition = Arc::clone(&ctx.extent);
     let local_identity = ctx.local_identity.clone();
 
     crate::platform::shared::tokio_runtime::global_runtime_handle().spawn(run_accept_loop(
@@ -92,7 +93,7 @@ async fn run_accept_loop(
     endpoint: Arc<Endpoint>,
     running: Arc<AtomicBool>,
     network: Arc<PeerTraffic>,
-    transition: Arc<TransitionState>,
+    transition: Arc<DisplayExtent>,
     local_identity: Option<PeerRefSnapshot>,
 ) {
     while running.load(Ordering::Relaxed) && !endpoint.is_shutting_down() {
@@ -147,7 +148,7 @@ async fn run_accept_loop(
 async fn handle_inbound_connection(
     endpoint: Arc<Endpoint>,
     network: Arc<PeerTraffic>,
-    transition: Arc<TransitionState>,
+    transition: Arc<DisplayExtent>,
     local_identity: Option<PeerRefSnapshot>,
     conn: Arc<TrackedConnection>,
 ) {
@@ -213,7 +214,7 @@ async fn handle_inbound_connection(
 
 fn local_handshake_peer(
     endpoint: &Endpoint,
-    transition: &TransitionState,
+    transition: &DisplayExtent,
     local_identity: Option<&PeerRefSnapshot>,
 ) -> Option<HandshakePeer> {
     let listen_port = endpoint.local_addr().ok().map(|addr| addr.port());
@@ -253,28 +254,26 @@ fn local_handshake_peer(
 
 struct InputLoopState {
     last_cadence_flush: Instant,
-    smoother: MovementSmoother,
+    motion: SessionMotion,
     fragment_reassembly: HashMap<u16, PendingMessage>,
     last_ping: Instant,
     last_housekeeping: Instant,
     last_timeout_check: Instant,
     last_keep_alive: Instant,
     emergency_tracker: EmergencyUnlockTracker,
-    outbound_motion: OutboundMotion,
 }
 
 impl InputLoopState {
     fn new() -> Self {
         Self {
             last_cadence_flush: Instant::now(),
-            smoother: MovementSmoother::new(),
+            motion: SessionMotion::new(),
             fragment_reassembly: HashMap::new(),
             last_ping: Instant::now() - super::PING_INTERVAL,
             last_housekeeping: Instant::now(),
             last_timeout_check: Instant::now(),
             last_keep_alive: Instant::now(),
             emergency_tracker: EmergencyUnlockTracker::new(),
-            outbound_motion: OutboundMotion::default(),
         }
     }
 
@@ -302,8 +301,7 @@ impl InputLoopState {
             ctx,
             event,
             &mut self.emergency_tracker,
-            &mut self.outbound_motion,
-            &mut self.smoother,
+            &mut self.motion,
         );
 
         let mut processed = 1;
@@ -313,13 +311,7 @@ impl InputLoopState {
             };
             processed += 1;
             self.on_local_event(&event);
-            process_local_event(
-                ctx,
-                event,
-                &mut self.emergency_tracker,
-                &mut self.outbound_motion,
-                &mut self.smoother,
-            );
+            process_local_event(ctx, event, &mut self.emergency_tracker, &mut self.motion);
         }
 
         if cadence_us > 0 {
@@ -366,8 +358,7 @@ impl InputLoopState {
                                 ctx,
                                 &conn,
                                 packet,
-                                &mut self.smoother,
-                                &mut self.outbound_motion,
+                                &mut self.motion,
                             );
                         }
                     }
@@ -391,14 +382,13 @@ impl InputLoopState {
                         ctx,
                         &conn,
                         packet,
-                        &mut self.smoother,
-                        &mut self.outbound_motion,
+                        &mut self.motion,
                     );
                 }
             }
         }
-        let injected = tick_smoother(ctx, &*ctx.injection, &mut self.smoother);
-        if self.smoother.active {
+        let injected = tick_smoother(ctx, &*ctx.injection, &mut self.motion.smoother);
+        if self.motion.smoother.active {
             ctx.network.record_smoother_tick(injected);
         }
         process_control_messages(ctx).await;
@@ -409,16 +399,16 @@ impl InputLoopState {
 
         let now_us = ctx.network.mono_us();
         if let Err(error) = ctx
-            .transition
+            .extent
             .refresh_topology_if_due(&*ctx.display, now_us)
         {
             debug!(error = %error, "failed to refresh display topology");
         }
-        check_peer_timeouts(ctx, &mut self.smoother, now_us);
+        check_peer_timeouts(ctx, &mut self.motion.smoother, now_us);
 
         let injection = &*ctx.injection;
-        let injected = tick_smoother(ctx, injection, &mut self.smoother);
-        if self.smoother.active {
+        let injected = tick_smoother(ctx, injection, &mut self.motion.smoother);
+        if self.motion.smoother.active {
             ctx.network.record_smoother_tick(injected);
         }
 
@@ -428,14 +418,14 @@ impl InputLoopState {
         }
 
         if self.last_timeout_check.elapsed() >= TIMEOUT_CHECK_INTERVAL {
-            run_timeout_check(ctx, endpoint, &mut self.smoother);
+            run_timeout_check(ctx, endpoint, &mut self.motion.smoother);
             endpoint.prune_closed();
             self.last_timeout_check = Instant::now();
         }
 
         if self.last_keep_alive.elapsed() >= KEEP_ALIVE_INTERVAL {
             if ctx.network.keep_mouse_alive() {
-                if ctx.cursor.mode() == TransferMode::LocalControl {
+                if ctx.mode_phase.mode() == TransferMode::LocalControl {
                     let _ = ctx.injection.inject_mouse_move_relative(1, 0);
                     let _ = ctx.injection.inject_mouse_move_relative(-1, 0);
                 }
@@ -502,7 +492,7 @@ fn tick_smoother(
     injection: &dyn crate::platform::EventInjection,
     smoother: &mut MovementSmoother,
 ) -> bool {
-    if !ctx.cursor.mode().owns_cursor() {
+    if !ctx.mode_phase.mode().owns_cursor() {
         smoother.deactivate();
         return false;
     }
@@ -534,28 +524,28 @@ fn process_local_event(
     ctx: &ThreadContext,
     event: CapturedInputEvent,
     emergency_tracker: &mut EmergencyUnlockTracker,
-    outbound_motion: &mut OutboundMotion,
-    smoother: &mut MovementSmoother,
+    motion: &mut SessionMotion,
 ) {
     let now_us = ctx.network.mono_us();
-    let was_remote_control = ctx.cursor.mode().is_remote_control();
+    let was_remote_control = ctx.mode_phase.mode().is_remote_control();
 
     let tap_keycode = ctx.network.release_tap_keycode();
     if emergency_tracker.process_event_in_mode(&event, now_us, tap_keycode, was_remote_control) {
         emergency_tracker.reset();
-        outbound_motion.reset();
-        smoother.deactivate();
+        motion.reset_accumulators();
+        motion.smoother.deactivate();
         perform_emergency_unlock(ctx);
         return;
     }
 
     if let CapturedInputEvent::MouseButton { button, pressed } = event {
-        ctx.cursor.set_button_state(button, pressed);
         if pressed {
-            ctx.edge_dwell
-                .lock()
-                .expect("edge_dwell lock poisoned")
-                .forget();
+            ctx.mode_phase.press_button(button);
+        } else {
+            ctx.mode_phase.release_button(button);
+        }
+        if pressed {
+            ctx.crossing.forget();
         }
     }
 
@@ -582,17 +572,17 @@ fn process_local_event(
         handle_local_mouse_move(ctx, x, y, dx.round() as i32, dy.round() as i32);
     }
 
-    let mode = ctx.cursor.mode();
+    let mode = ctx.mode_phase.mode();
     if !was_remote_control && mode.is_remote_control() {
         emergency_tracker.reset();
-        outbound_motion.reset();
+        motion.reset_accumulators();
         return;
     }
 
     if !mode.is_remote_control() {
         if was_remote_control {
             emergency_tracker.reset();
-            outbound_motion.reset();
+            motion.reset_accumulators();
             ctx.network.stop_outbound_input();
             let _ = ctx.injection.release_all_keys();
         }
@@ -608,7 +598,7 @@ fn process_local_event(
                 domain = "runtime.input",
                 warning_key = "remote_input_session_missing",
                 event = ?event,
-                phase = ctx.cursor.phase_name(),
+                phase = ctx.mode_phase.phase_name(),
                 "remote input rejected because no outbound input session exists"
             );
         }
@@ -616,15 +606,15 @@ fn process_local_event(
     };
     let session_id = session.motion_session_id;
 
-    if outbound_motion.session_id() != Some(session_id) {
-        outbound_motion.reset();
-        smoother.deactivate();
+    if motion.outbound_session() != Some(session_id) {
+        motion.reset_accumulators();
+        motion.smoother.deactivate();
     }
 
     let target_platform = ctx.network.target_platform(session.target);
     let outbound = match event {
         CapturedInputEvent::MouseMove { dx, dy, .. } => {
-            outbound_motion.record(session_id, dx, dy).into_event()
+            motion.fold_local(session_id, dx, dy).into_event()
         }
         CapturedInputEvent::MouseButton { button, pressed } => {
             Event::MouseButton { button, pressed }
@@ -692,10 +682,10 @@ fn flush_due_input(ctx: &ThreadContext) {
 }
 
 pub(crate) fn perform_emergency_unlock(ctx: &ThreadContext) {
-    if ctx.cursor.mode() == TransferMode::LocalControl && ctx.cursor.pending_handoff().is_none() {
+    if ctx.mode_phase.mode() == TransferMode::LocalControl && ctx.mode_phase.pending_handoff().is_none() {
         return;
     }
-    let (handoff, runtime_recovery) = ctx.cursor.take_pending_handoff_and_recovery();
+    let (handoff, runtime_recovery) = ctx.mode_phase.take_pending_handoff_and_recovery();
     tracing::warn!(
         domain = "runtime.emergency",
         transition_key = "handoff_recovery",
@@ -703,31 +693,12 @@ pub(crate) fn perform_emergency_unlock(ctx: &ThreadContext) {
         "emergency unlock triggered: restoring local control"
     );
     ctx.network.stop_outbound_input();
-    ctx.cursor.clear_pressed_buttons();
-    ctx.edge_dwell
-        .lock()
-        .expect("edge_dwell lock poisoned")
-        .forget();
-    let (recovery, recovery_source) = runtime_recovery
-        .map(|position| (Some(position), "runtime_source"))
-        .or_else(|| {
-            ctx.cursor
-                .last_edge_position()
-                .map(|pos| (Some(pos), "last_edge"))
-        })
-        .or_else(|| match ctx.transition.topology_snapshot() {
-            Ok(topology) => Some((
-                Some(crate::platform::shared::topology::recovery_point(&topology)),
-                "topology_center",
-            )),
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to read display topology for recovery warp");
-                Some((None, "none"))
-            }
-        })
-        .unwrap_or((None, "none"));
+    ctx.mode_phase.clear_pressed_buttons();
+    ctx.crossing.forget();
+    let choice = super::RecoveryChoice::new(&ctx.mode_phase, &ctx.extent);
+    let (recovery, recovery_source) = choice.recovery_point(None, runtime_recovery);
     tracing::info!(
-        domain = "runtime.transition",
+        domain = "runtime.extent",
         transition_key = "handoff_recovery",
         handoff_id = handoff.as_ref().map(|value| value.motion_session_id),
         recovery_x = recovery.map(|value| value.0),
@@ -736,9 +707,9 @@ pub(crate) fn perform_emergency_unlock(ctx: &ThreadContext) {
         "restoring local cursor after emergency unlock"
     );
     let _ = ctx
-        .cursor
-        .transition_to_local_control(&*ctx.injection, recovery);
-    ctx.cursor.record_transition(ctx.network.mono_us());
+        .mode_phase
+        .restore_local(&*ctx.injection, recovery);
+    ctx.mode_phase.record_transition(ctx.network.mono_us());
 }
 
 async fn process_control_messages(ctx: &ThreadContext) {
@@ -831,7 +802,7 @@ fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now
         }
     }
 
-    if ctx.cursor.mode().is_remote_control() {
+    if ctx.mode_phase.mode().is_remote_control() {
         let active_target = ctx.network.active_target();
         let target_live = active_target.is_some_and(|addr| {
             let ref_us = ctx.network.timeout_reference_us(addr);
@@ -868,7 +839,7 @@ fn run_housekeeping(ctx: &ThreadContext, last_ping: &mut Instant) {
     let now = ctx.network.mono_us();
     let last_send = ctx.network.last_send_us();
     if now.saturating_sub(last_send) >= HEARTBEAT_INTERVAL.as_micros() as u64 {
-        let state = input_activity_state(ctx.cursor.mode(), now, ctx.network.last_input_us());
+        let state = input_activity_state(ctx.mode_phase.mode(), now, ctx.network.last_input_us());
         let _ = ctx
             .network
             .broadcast(vec![Event::Heartbeat { state }]);
