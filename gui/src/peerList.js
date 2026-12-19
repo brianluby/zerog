@@ -6,15 +6,15 @@ import {
   getPeerConnectionState,
   getPeerDisplayName,
   getPeerOsKind,
-  getPeerRowKey,
   isPeerConnectable,
   isPeerConnected,
   isPeerPaired,
+  normalizePeerId,
 } from "./peerViewModel.js";
 
-export function normalizePeerId(peerId) {
-  return String(peerId ?? "").trim().toLowerCase();
-}
+// Re-exported so existing layout-model imports keep working; the canonical
+// definition lives in peerViewModel.js.
+export { normalizePeerId };
 
 function peerPriority(peer) {
   if (peer?.is_local) {
@@ -98,10 +98,7 @@ export function renderPeerList({
   ui,
   isStatusTabActive,
   appendEmptyPeerMessage,
-  onConnectPeer,
-  onDisconnectPeer,
-  onUnpairPeer,
-  onCancelPeer,
+  onPeerAction,
 }) {
   const normalizedPeers = normalizePeersSnapshot(peers);
   state.peers = normalizedPeers;
@@ -113,12 +110,50 @@ export function renderPeerList({
     return normalizedPeers;
   }
 
+  // A rebuild must not lose the reader's place: remember the list's scroll
+  // position and which row button (if any) held focus, then restore both.
+  const hadFocusInList = ui.peerList.contains(document.activeElement);
+  const focusedAction = hadFocusInList
+    ? document.activeElement?.dataset?.peerAction
+    : null;
+  const focusedPeerId = hadFocusInList
+    ? document.activeElement?.closest?.("[data-peer-id]")?.dataset?.peerId
+    : null;
+  const scrollTop = ui.peerList.scrollTop;
+
+  const restoreView = () => {
+    ui.peerList.scrollTop = scrollTop;
+    if (!hadFocusInList) {
+      return;
+    }
+    const restored = focusedPeerId
+      ? Array.from(
+          ui.peerList.querySelectorAll("[data-peer-id] [data-peer-action]"),
+        ).find(
+          (button) =>
+            button.closest("[data-peer-id]")?.dataset?.peerId ===
+              focusedPeerId && button.dataset.peerAction === focusedAction,
+        )
+      : null;
+    if (restored) {
+      restored.focus();
+    } else {
+      // The focused row is gone; land on the list itself, never on a
+      // different peer's row.
+      if (!ui.peerList.hasAttribute("tabindex")) {
+        ui.peerList.tabIndex = -1;
+      }
+      ui.peerList.focus();
+    }
+  };
+
   ui.peerList.innerHTML = "";
 
   if (!visiblePeers.length) {
     appendEmptyPeerMessage(
       "No peers discovered. Peers appear when their engine is running.",
     );
+    restoreView();
     return normalizedPeers;
   }
 
@@ -131,7 +166,7 @@ export function renderPeerList({
 
   const renderItem = (peer) => {
     const item = document.createElement("li");
-    item.dataset.peerId = getPeerRowKey(peer);
+    item.dataset.peerId = normalizePeerId(peer.peer_id);
 
     const connected = isPeerConnected(peer, state.status);
     const connState = getPeerConnectionState(peer, state.status);
@@ -210,8 +245,8 @@ export function renderPeerList({
       actionButton.title = "Cancel connection";
       actionButton.setAttribute("aria-label", `Cancel connection to ${getPeerDisplayName(peer, visiblePeers)}`);
       actionButton.addEventListener("click", () => {
-        if (typeof onCancelPeer === "function") {
-          onCancelPeer(peer.peer_id);
+        if (typeof onPeerAction === "function") {
+          onPeerAction(peer.peer_id, "cancel");
         }
       });
     } else {
@@ -219,14 +254,8 @@ export function renderPeerList({
       actionButton.textContent = connected ? "Disconnect" : "Connect";
       actionButton.dataset.peerAction = connected ? "disconnect" : "connect";
       actionButton.addEventListener("click", () => {
-        if (connected) {
-          if (typeof onDisconnectPeer === "function") {
-            onDisconnectPeer(peer.peer_id);
-          }
-        } else {
-          if (typeof onConnectPeer === "function") {
-            onConnectPeer(peer.peer_id);
-          }
+        if (typeof onPeerAction === "function") {
+          onPeerAction(peer.peer_id, connected ? "disconnect" : "connect");
         }
       });
     }
@@ -239,8 +268,8 @@ export function renderPeerList({
       forgetButton.textContent = "Forget";
       forgetButton.dataset.peerAction = "forget";
       forgetButton.addEventListener("click", () => {
-        if (typeof onUnpairPeer === "function") {
-          onUnpairPeer(peer.peer_id);
+        if (typeof onPeerAction === "function") {
+          onPeerAction(peer.peer_id, "forget");
         }
       });
       actions.append(forgetButton);
@@ -267,5 +296,6 @@ export function renderPeerList({
     });
   }
 
+  restoreView();
   return normalizedPeers;
 }
