@@ -1,4 +1,4 @@
-import { createLayoutController } from "./layoutDiagram.js";
+import { createArrangementEditor } from "./layoutDiagram.js";
 import { createConfigSaveQueue } from "./configSaveQueue.js";
 import { renderPeerList } from "./peerList.js";
 import { formatPairingCode, formatPeerPlatformLabel, getLegacyIssueMessages } from "./peerViewModel.js";
@@ -2860,7 +2860,7 @@ async function handleDomContentLoaded() {
     onError: handleConfigSaveError,
     onIdle: applyPendingRemoteConfigIfSafe,
   });
-  layoutController = createLayoutController({
+  layoutController = createArrangementEditor({
     state,
     ui,
     perfLog,

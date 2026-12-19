@@ -158,7 +158,7 @@ function getEdgeCenterTarget(edge, size, anchorRect) {
 // first edge no placed display touches. Mirrors the runtime fallback contacts
 // in src/platform/shared/layout_state.rs, so the dashed spot shown for an
 // unplaced peer is the edge the cursor actually crosses to reach it.
-function assignFallbackEdges(config, unplacedPeerIds, usedEdges) {
+function fallbackEdgesFor(config, unplacedPeerIds, usedEdges) {
   const used = new Set(usedEdges);
   const edges = new Map();
   [...unplacedPeerIds]
@@ -180,7 +180,7 @@ const OPEN_SPOT_STEPS = [0, 1, -1, 2, -2, 3, -3];
 // Keeps the preferred spot when it is free; otherwise tries each edge's
 // center, then slides outward along the edges for the first spot that
 // touches no other display.
-function findOpenPlacement(preferred, peerId, size, anchorRect, occupied, localPeer) {
+function openSpotFor(preferred, peerId, size, anchorRect, occupied, localPeer) {
   const isOpen = (position) =>
     !placementWouldOverlap(peerId, position.x, position.y, size, {
       placements: occupied,
@@ -218,7 +218,7 @@ const DRAG_SLIDE_STEP = 2;
 // neighbour stops flush with it. Returns null when every edge is full. Lets a
 // drag slide past a neighbour instead of freezing whenever the closest edge
 // is taken.
-export function projectToOpenPlacement(peerId, targetX, targetY, size, { placements, localPeer }) {
+export function projectDragTarget(peerId, targetX, targetY, size, { placements, localPeer }) {
   const anchorRect = getAnchorRect(localPeer);
   const reachX = anchorRect.width / 2 + EDGE_MARGIN + size.width / 2;
   const reachY = anchorRect.height / 2 + EDGE_MARGIN + size.height / 2;
@@ -266,7 +266,7 @@ export function projectToOpenPlacement(peerId, targetX, targetY, size, { placeme
   return open ? { x: open.x, y: open.y } : null;
 }
 
-export function createLayoutModel(config, peers, status = null) {
+export function buildShownDisplays(config, peers, status = null) {
   const localPeer = getLocalPeer(peers);
   const remotePeers = getRemotePeers(peers, status);
   const anchorRect = getAnchorRect(localPeer);
@@ -295,7 +295,7 @@ export function createLayoutModel(config, peers, status = null) {
       return;
     }
     const size = getNodeSize(peer);
-    const position = findOpenPlacement(
+    const position = openSpotFor(
       existing,
       peerId,
       size,
@@ -313,7 +313,7 @@ export function createLayoutModel(config, peers, status = null) {
       usedEdges.add(edge);
     }
   });
-  const fallbackEdges = assignFallbackEdges(
+  const fallbackEdges = fallbackEdgesFor(
     config,
     remotePeers
       .map((peer) => normalizePeerId(peer.peer_id))
@@ -331,7 +331,7 @@ export function createLayoutModel(config, peers, status = null) {
       let position = existing;
       if (!existing) {
         const target = getEdgeCenterTarget(fallbackEdges.get(peerId), size, anchorRect);
-        position = findOpenPlacement(
+        position = openSpotFor(
           normalizeConnectedPlacement(target.x, target.y, size, anchorRect),
           peerId,
           size,

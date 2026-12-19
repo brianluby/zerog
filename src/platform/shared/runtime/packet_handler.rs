@@ -6,7 +6,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::core::layout::rebase_layout_update;
+
 use crate::core::peer_state::canonical_peer_id;
 use tracing::{debug, info, trace, warn};
 
@@ -311,7 +311,7 @@ fn handle_layout_update(ctx: &ThreadContext, addr: SocketAddr, update: LayoutUpd
         );
         return;
     };
-    let Some(update) = rebase_layout_update(update, sender_peer_id, receiver_peer_id) else {
+    let Some(update) = update.rebased_for(sender_peer_id, receiver_peer_id) else {
         debug!(
             sender_peer_id,
             receiver_peer_id, "ignored layout update without receiver placement"
@@ -600,7 +600,12 @@ fn prepare_handoff(
         }
     };
     let position =
-        edge_point_from_contact_span_bp(contact.local, &topology, request.receiver_position_bp);
+        edge_point_from_contact_span_bp(
+            contact.here_edge,
+            contact.here_span,
+            &topology,
+            request.receiver_position_bp,
+        );
     Some(IncomingHandoff {
         request,
         request_seq,
@@ -1115,8 +1120,8 @@ mod tests {
                 .find(|contact| contact.peer_id == pair.a.peer_id)
                 .expect("peer B should resolve a runtime contact for peer A");
 
-            assert!(a_contact.local.start_bp > 0 || a_contact.local.end_bp < 10_000);
-            assert!(b_contact.local.start_bp > 0 || b_contact.local.end_bp < 10_000);
+            assert!(a_contact.here_span.start_bp > 0 || a_contact.here_span.end_bp < 10_000);
+            assert!(b_contact.here_span.start_bp > 0 || b_contact.here_span.end_bp < 10_000);
 
             Ok(())
         })

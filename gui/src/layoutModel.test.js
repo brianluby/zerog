@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import { getNodeSize, getTouchingEdge, normalizeConnectedPlacement } from "./layoutMath.js";
 import {
   buildConfigPayload,
-  createLayoutModel,
+  buildShownDisplays,
   getAnchorRect,
   placementWouldOverlap,
-  projectToOpenPlacement,
+  projectDragTarget,
 } from "./layoutModel.js";
 
 const FULL_HD = { x: 0, y: 0, width: 1920, height: 1080 };
@@ -23,7 +23,7 @@ function makePeer(peerId, bounds = FULL_HD) {
 const localPeer = { ...makePeer("local"), is_local: true };
 
 function buildModel(placements, remotePeers) {
-  return createLayoutModel({ placements }, [localPeer, ...remotePeers], {});
+  return buildShownDisplays({ placements }, [localPeer, ...remotePeers], {});
 }
 
 function expectNoOverlaps(model) {
@@ -46,7 +46,7 @@ function expectTouchesLocalEdge(model, item) {
   });
 }
 
-describe("createLayoutModel fallback placement", () => {
+describe("buildShownDisplays fallback placement", () => {
   it("keeps a new peer off a persisted peer at its default spot", () => {
     const mac = makePeer("mac");
     const persistedMac = buildModel([], [mac]).placements[0];
@@ -112,7 +112,7 @@ describe("createLayoutModel fallback placement", () => {
   });
 });
 
-describe("createLayoutModel with three machines", () => {
+describe("buildShownDisplays with three machines", () => {
   const anchorRect = getAnchorRect(localPeer);
   const size = { width: 180, height: 101 };
   const rightX = anchorRect.width / 2 + 8 + size.width / 2;
@@ -177,7 +177,7 @@ describe("createLayoutModel with three machines", () => {
   });
 });
 
-describe("projectToOpenPlacement", () => {
+describe("projectDragTarget", () => {
   it("slides past a neighbour that fills the nearest edge instead of freezing", () => {
     const tall = makePeer("tall", { x: 0, y: 0, width: 1080, height: 1920 });
     const dragged = makePeer("dragged");
@@ -193,7 +193,7 @@ describe("projectToOpenPlacement", () => {
     // Pointer just right of the local display's lower-right corner, where
     // the right edge is the closest one but is taken by `tall`.
     const target = { x: anchorRect.width / 2 + 40, y: anchorRect.height / 2 + 10 };
-    const spot = projectToOpenPlacement("dragged", target.x, target.y, draggedSize, cache);
+    const spot = projectDragTarget("dragged", target.x, target.y, draggedSize, cache);
 
     expect(spot).not.toBeNull();
     expect(placementWouldOverlap("dragged", spot.x, spot.y, draggedSize, cache)).toBe(false);

@@ -158,6 +158,32 @@ impl VirtualCoords {
 }
 
 impl PeerEdge {
+    /// The edge on the opposite side of a display.
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    /// Parses one of the four canonical lowercase edge names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    /// Edge order used when spreading fallback contacts over free edges.
+    pub const fn ordering_for_fallback() -> [Self; 4] {
+        [Self::Right, Self::Left, Self::Top, Self::Bottom]
+    }
+
     /// Returns the canonical lowercase edge label used in config and serialization.
     pub fn as_str(self) -> &'static str {
         match self {

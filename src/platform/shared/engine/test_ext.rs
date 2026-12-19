@@ -107,8 +107,10 @@ impl PlatformEngineTestExt for RuntimeEngineImpl {
                     .map(|contact| RuntimeContactSnapshot {
                         peer_id: contact.peer_id,
                         addr: contact.addr,
-                        local: contact.local,
-                        remote: contact.remote,
+                        here_edge: contact.here_edge,
+                        peer_edge: contact.peer_edge,
+                        here_span: contact.here_span,
+                        peer_span: contact.peer_span,
                     })
                     .collect()
             })

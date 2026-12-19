@@ -37,12 +37,9 @@ function getNodeRectForCenter(x, y, size) {
   };
 }
 
-function setViewBoxForNodes(svg, nodeRects) {
+export function diagramViewBox(nodeRects) {
   if (!nodeRects.length) {
-    if (svg.getAttribute("viewBox") !== "0 0 1000 700") {
-      svg.setAttribute("viewBox", "0 0 1000 700");
-    }
-    return;
+    return "0 0 1000 700";
   }
 
   const minX = Math.min(...nodeRects.map((rect) => rect.x));
@@ -57,11 +54,14 @@ function setViewBoxForNodes(svg, nodeRects) {
   const nextMinY = Math.round(minY - padding);
   const nextWidth = Math.round(width);
   const nextHeight = Math.round(height);
-  const nextViewBox = `${nextMinX} ${nextMinY} ${nextWidth} ${nextHeight}`;
+  return `${nextMinX} ${nextMinY} ${nextWidth} ${nextHeight}`;
+}
+
+function setViewBoxForNodes(svg, nodeRects) {
+  const nextViewBox = diagramViewBox(nodeRects);
   if (svg.getAttribute("viewBox") !== nextViewBox) {
     svg.setAttribute("viewBox", nextViewBox);
   }
-  return { minX: nextMinX, minY: nextMinY, width: nextWidth, height: nextHeight };
 }
 
 function truncateLabel(text, maxChars) {
@@ -157,7 +157,7 @@ function formatDisplayResolution(shape, bounds) {
   return res;
 }
 
-function buildLocalTooltip(localPeer, shape) {
+function localTooltipLines(localPeer, shape) {
   const fullName = localPeer?.name ?? "Local";
   const bounds = getVirtualBounds(localPeer);
   const platform = formatPeerPlatformLabel(localPeer?.platform);
@@ -170,10 +170,10 @@ function buildLocalTooltip(localPeer, shape) {
   if (addr) {
     lines.push(`Address: ${addr}`);
   }
-  return lines.join("\n");
+  return lines;
 }
 
-function buildPeerTooltip(item, peers, status, shape, activeTransfer) {
+function nodeTooltipLines(item, peers, status, shape, activeTransfer) {
   const fullName = getPeerDisplayName(item.peer, peers);
   const bounds = getVirtualBounds(item.peer);
   const platform = formatPeerPlatformLabel(item.peer?.platform);
@@ -198,7 +198,7 @@ function buildPeerTooltip(item, peers, status, shape, activeTransfer) {
   if (Number.isFinite(item.peer?.last_seen_ms)) {
     lines.push(`Last seen: ${formatRelativeTime(item.peer.last_seen_ms)}`);
   }
-  return lines.join("\n");
+  return lines;
 }
 
 function appendLocalNode(svg, localPeer, localSize) {
@@ -211,7 +211,7 @@ function appendLocalNode(svg, localPeer, localSize) {
   const maxChars = Math.max(8, Math.floor(frame.width / 9.5));
 
   const tooltip = createSvgElement("title");
-  tooltip.textContent = buildLocalTooltip(localPeer, shape);
+  tooltip.textContent = localTooltipLines(localPeer, shape).join("\n");
   group.appendChild(tooltip);
 
   group.appendChild(
@@ -276,7 +276,7 @@ function appendPeerNode(svg, item, peers, status, activePeerId, dropTargetPeerId
   const labelY = hasSubtag || activeTransfer ? item.y - 8 : item.y;
 
   const tooltip = createSvgElement("title");
-  tooltip.textContent = buildPeerTooltip(item, peers, status, shape, activeTransfer);
+  tooltip.textContent = nodeTooltipLines(item, peers, status, shape, activeTransfer).join("\n");
   group.appendChild(tooltip);
 
   group.appendChild(
