@@ -1,6 +1,6 @@
 use crate::core::api::{ConfigSnapshot, PeerRefSnapshot};
 use crate::core::events::LayoutPlacement;
-use crate::core::layout::resolved_layout_from_config;
+use crate::core::layout::{ContactList, PeerEdgeChoice};
 use crate::core::peer_state::PeerRuntimeStateSnapshot;
 use crate::core::platform::EdgeAssignments;
 use crate::core::platform::engine::SessionEvent;
@@ -176,17 +176,33 @@ impl SessionManager {
             .iter()
             .map(|(peer_id, record)| (peer_id.clone(), record.addr))
             .collect::<HashMap<_, _>>();
-        let fallback_edges = state
+        let bootstrap: Vec<PeerEdgeChoice> = state
             .peers
             .iter()
-            .map(|(peer_id, record)| (peer_id.clone(), record.edge))
-            .collect::<HashMap<_, _>>();
-        let resolved = state
+            .map(|(peer_id, record)| PeerEdgeChoice {
+                peer_id: peer_id.clone(),
+                edge: record.edge,
+            })
+            .collect();
+        let connected_peer_ids: Vec<String> = peer_addrs.keys().cloned().collect();
+        let here_bounds =
+            local_bounds.unwrap_or_else(|| DisplayBounds::reported_or_default(None, None));
+        let peer_bounds: Vec<(String, DisplayBounds)> =
+            peer_bounds.into_iter().collect();
+        let no_placements: Vec<LayoutPlacement> = Vec::new();
+        let placements = state
             .layout_config
             .as_ref()
-            .map(|config| resolved_layout_from_config(config, local_bounds, &peer_bounds))
-            .unwrap_or_default();
-        runtime_contacts_for_peers(&resolved, &peer_addrs, &fallback_edges)
+            .map(|config| &config.placements)
+            .unwrap_or(&no_placements);
+        let contacts = ContactList::build(
+            placements,
+            &here_bounds,
+            &peer_bounds,
+            &connected_peer_ids,
+            &bootstrap,
+        );
+        runtime_contacts_for_peers(&contacts, &peer_addrs)
     }
 
     fn layout_update_for_config(

@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::core::api::{ConfigSnapshot, PeerRefSnapshot};
 use crate::core::events::{Event, LayoutUpdateEvent};
-use crate::core::layout::{EdgeSpanBp, bootstrap_edge_for_placement};
+use crate::core::layout::{CrossingSpan, PeerEdgeChoice};
 use crate::core::peer_state::PeerRuntimeStateSnapshot;
 use crate::core::platform::traits::{
     DisplayManager, EventCapture, EventInjection, PermissionChecker, ThroughputMetrics,
@@ -37,32 +37,10 @@ pub struct EdgeAssignments {
 impl EdgeAssignments {
     /// Builds edge assignments from the persisted config snapshot.
     pub fn from_config(config: &ConfigSnapshot) -> Self {
-        let mut by_peer = BTreeMap::new();
-
-        for (peer_id, edge) in [
-            (normalized_peer_id(config.left.as_deref()), PeerEdge::Left),
-            (normalized_peer_id(config.right.as_deref()), PeerEdge::Right),
-            (normalized_peer_id(config.top.as_deref()), PeerEdge::Top),
-            (
-                normalized_peer_id(config.bottom.as_deref()),
-                PeerEdge::Bottom,
-            ),
-        ] {
-            if let Some(peer_id) = peer_id {
-                by_peer.insert(peer_id.to_string(), edge);
-            }
-        }
-
-        for placement in &config.placements {
-            let peer_id = placement.peer_id.trim();
-            if peer_id.is_empty() || by_peer.contains_key(peer_id) {
-                continue;
-            }
-            by_peer.insert(
-                peer_id.to_string(),
-                bootstrap_edge_for_placement(placement, None),
-            );
-        }
+        let by_peer = PeerEdgeChoice::bootstrap_edges(config)
+            .into_iter()
+            .map(|choice| (choice.peer_id, choice.edge))
+            .collect();
 
         Self { by_peer }
     }
@@ -95,11 +73,6 @@ impl EdgeAssignments {
             .iter()
             .map(|(peer_id, edge)| (peer_id.as_str(), *edge))
     }
-}
-
-fn normalized_peer_id(value: Option<&str>) -> Option<&str> {
-    let trimmed = value?.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Runtime-originated session lifecycle event forwarded to the controller.
@@ -404,6 +377,8 @@ impl<T: RuntimeEngine + PlatformEngineTestExt> TestPlatformEngine for T {}
 pub struct RuntimeContactSnapshot {
     pub peer_id: String,
     pub addr: SocketAddr,
-    pub local: EdgeSpanBp,
-    pub remote: EdgeSpanBp,
+    pub here_edge: PeerEdge,
+    pub peer_edge: PeerEdge,
+    pub here_span: CrossingSpan,
+    pub peer_span: CrossingSpan,
 }

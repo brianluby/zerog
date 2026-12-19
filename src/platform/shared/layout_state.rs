@@ -1,6 +1,6 @@
-use crate::core::layout::{EdgeSpanBp, ResolvedLayout};
+use crate::core::layout::{ContactList, CrossingSpan};
 use crate::platform::PeerEdge;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
@@ -13,11 +13,13 @@ pub(crate) struct OutboundTarget {
 pub(crate) struct RuntimeContact {
     pub(crate) peer_id: String,
     pub(crate) addr: SocketAddr,
-    pub(crate) local: EdgeSpanBp,
-    pub(crate) remote: EdgeSpanBp,
+    pub(crate) here_edge: PeerEdge,
+    pub(crate) peer_edge: PeerEdge,
+    pub(crate) here_span: CrossingSpan,
+    pub(crate) peer_span: CrossingSpan,
     /// Whole-edge stand-in for a connected peer the layout does not place.
     /// Placed contacts win wherever both cover an edge position.
-    pub(crate) fallback: bool,
+    pub(crate) is_fallback: bool,
 }
 
 #[derive(Default)]
@@ -44,11 +46,11 @@ impl LayoutState {
     ) -> Option<RuntimeContact> {
         self.contacts()
             .into_iter()
-            .filter(|contact| contact.local.edge == edge && contact.local.contains(position_bp))
+            .filter(|contact| contact.here_edge == edge && contact.here_span.contains(position_bp))
             .min_by_key(|contact| {
-                let center = i32::from(contact.local.center_bp());
+                let centre = i32::from(contact.here_span.centre_bp());
                 let position = i32::from(position_bp);
-                (contact.fallback, (center - position).abs())
+                (contact.is_fallback, (centre - position).abs())
             })
     }
 
@@ -60,104 +62,70 @@ impl LayoutState {
     ) -> Option<RuntimeContact> {
         self.contacts()
             .into_iter()
-            .filter(|contact| contact.peer_id == peer_id && contact.local.edge == edge)
+            .filter(|contact| contact.peer_id == peer_id && contact.here_edge == edge)
             .min_by_key(|contact| {
-                let center = i32::from(contact.local.center_bp());
+                let centre = i32::from(contact.here_span.centre_bp());
                 let position = i32::from(position_bp);
-                (center - position).abs()
+                (centre - position).abs()
             })
     }
 }
 
+/// Pairs each derived contact (placed or fallback, built by
+/// `ContactList::build`) with its peer's current address; contacts for
+/// peers with no known address are dropped.
 pub(crate) fn runtime_contacts_for_peers(
-    resolved: &ResolvedLayout,
+    contacts: &ContactList,
     peer_addrs: &HashMap<String, SocketAddr>,
-    fallback_edges: &HashMap<String, PeerEdge>,
 ) -> Vec<RuntimeContact> {
-    let mut contacts = Vec::new();
-    let mut seen_peers = HashSet::new();
-    let mut used_edges = HashSet::new();
-
-    for contact in resolved.contacts() {
-        let Some(addr) = peer_addrs.get(&contact.peer_id).copied() else {
-            continue;
-        };
-        seen_peers.insert(contact.peer_id.clone());
-        used_edges.insert(contact.local.edge);
-        contacts.push(RuntimeContact {
-            peer_id: contact.peer_id.clone(),
-            addr,
-            local: contact.local,
-            remote: contact.remote,
-            fallback: false,
-        });
-    }
-
-    // Only peers missing from the layout get a stand-in contact. A placed peer
-    // without a contact sits apart from this display (for example beyond
-    // another machine), so giving it a whole edge would send the cursor past
-    // the display in between. Peers are visited in id order and spread over
-    // free edges so two unplaced peers never compete for the same edge.
-    // Mirrors `assignFallbackEdges` in `gui/src/layoutModel.js`.
-    let mut unplaced: Vec<_> = peer_addrs
-        .iter()
-        .filter(|(peer_id, _)| !seen_peers.contains(*peer_id) && !resolved.is_placed(peer_id))
-        .collect();
-    unplaced.sort_by(|a, b| a.0.cmp(b.0));
-
-    for (peer_id, addr) in unplaced {
-        let preferred = fallback_edges
-            .get(peer_id)
-            .copied()
-            .unwrap_or(PeerEdge::Right);
-        let edge = std::iter::once(preferred)
-            .chain(FALLBACK_EDGE_ORDER)
-            .find(|edge| !used_edges.contains(edge))
-            .unwrap_or(preferred);
-        used_edges.insert(edge);
-        contacts.push(RuntimeContact {
-            peer_id: peer_id.clone(),
-            addr: *addr,
-            local: EdgeSpanBp {
-                edge,
-                start_bp: 0,
-                end_bp: 10_000,
-            },
-            remote: EdgeSpanBp {
-                edge: match edge {
-                    PeerEdge::Left => PeerEdge::Right,
-                    PeerEdge::Right => PeerEdge::Left,
-                    PeerEdge::Top => PeerEdge::Bottom,
-                    PeerEdge::Bottom => PeerEdge::Top,
-                },
-                start_bp: 0,
-                end_bp: 10_000,
-            },
-            fallback: true,
-        });
-    }
-
     contacts
+        .items
+        .iter()
+        .filter_map(|contact| {
+            peer_addrs.get(&contact.peer_id).copied().map(|addr| RuntimeContact {
+                peer_id: contact.peer_id.clone(),
+                addr,
+                here_edge: contact.here_edge,
+                peer_edge: contact.peer_edge,
+                here_span: contact.here_span,
+                peer_span: contact.peer_span,
+                is_fallback: contact.is_fallback,
+            })
+        })
+        .collect()
 }
-
-const FALLBACK_EDGE_ORDER: [PeerEdge; 4] = [
-    PeerEdge::Right,
-    PeerEdge::Left,
-    PeerEdge::Top,
-    PeerEdge::Bottom,
-];
 
 #[cfg(test)]
 mod tests {
     use super::{runtime_contacts_for_peers, LayoutState};
-    use crate::core::api::ConfigSnapshot;
     use crate::core::events::LayoutPlacement;
-    use crate::core::layout::{
-        EdgeSpanBp, LayoutContact, ResolvedLayout, resolved_layout_from_config,
-    };
+    use crate::core::layout::{ContactList, CrossingContact, CrossingSpan, PeerEdgeChoice};
+    use crate::core::platform::DisplayBounds;
     use crate::platform::PeerEdge;
     use std::collections::HashMap;
     use std::net::SocketAddr;
+
+    fn contact_list(
+        placements: &[LayoutPlacement],
+        connected: &[&str],
+        preferred: &[(&str, PeerEdge)],
+    ) -> ContactList {
+        let connected: Vec<String> = connected.iter().map(|id| id.to_string()).collect();
+        let bootstrap: Vec<PeerEdgeChoice> = preferred
+            .iter()
+            .map(|(peer_id, edge)| PeerEdgeChoice {
+                peer_id: peer_id.to_string(),
+                edge: *edge,
+            })
+            .collect();
+        ContactList::build(
+            placements,
+            &DisplayBounds::reported_or_default(None, None),
+            &[],
+            &connected,
+            &bootstrap,
+        )
+    }
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -174,24 +142,21 @@ mod tests {
 
     #[test]
     fn placed_peer_beyond_a_neighbour_gets_no_fallback_edge() {
-        let config = ConfigSnapshot {
-            placements: vec![
-                placement("peer-far", 332, 0),
-                placement("peer-middle", 166, 0),
-            ],
-            ..Default::default()
-        };
-        let resolved = resolved_layout_from_config(&config, None, &HashMap::new());
+        let placements = vec![
+            placement("peer-far", 332, 0),
+            placement("peer-middle", 166, 0),
+        ];
+        let resolved = contact_list(
+            &placements,
+            &["peer-far", "peer-middle"],
+            &[("peer-far", PeerEdge::Right), ("peer-middle", PeerEdge::Right)],
+        );
         let peer_addrs = HashMap::from([
             ("peer-far".to_string(), addr(5001)),
             ("peer-middle".to_string(), addr(5002)),
         ]);
-        let fallback_edges = HashMap::from([
-            ("peer-far".to_string(), PeerEdge::Right),
-            ("peer-middle".to_string(), PeerEdge::Right),
-        ]);
 
-        let contacts = runtime_contacts_for_peers(&resolved, &peer_addrs, &fallback_edges);
+        let contacts = runtime_contacts_for_peers(&resolved, &peer_addrs);
 
         assert_eq!(contacts.len(), 1);
         assert_eq!(contacts[0].peer_id, "peer-middle");
@@ -199,29 +164,29 @@ mod tests {
 
     #[test]
     fn unplaced_peers_spread_over_free_edges_in_id_order() {
-        let config = ConfigSnapshot {
-            placements: vec![placement("peer-placed", 166, 0)],
-            ..Default::default()
-        };
-        let resolved = resolved_layout_from_config(&config, None, &HashMap::new());
+        let placements = vec![placement("peer-placed", 166, 0)];
+        let resolved = contact_list(
+            &placements,
+            &["peer-placed", "peer-z", "peer-y"],
+            &[
+                ("peer-placed", PeerEdge::Right),
+                ("peer-z", PeerEdge::Right),
+                ("peer-y", PeerEdge::Right),
+            ],
+        );
         let peer_addrs = HashMap::from([
             ("peer-placed".to_string(), addr(5001)),
             ("peer-z".to_string(), addr(5002)),
             ("peer-y".to_string(), addr(5003)),
         ]);
-        let fallback_edges = HashMap::from([
-            ("peer-placed".to_string(), PeerEdge::Right),
-            ("peer-z".to_string(), PeerEdge::Right),
-            ("peer-y".to_string(), PeerEdge::Right),
-        ]);
 
         for _ in 0..8 {
-            let contacts = runtime_contacts_for_peers(&resolved, &peer_addrs, &fallback_edges);
+            let contacts = runtime_contacts_for_peers(&resolved, &peer_addrs);
             let edge_of = |peer_id: &str| {
                 contacts
                     .iter()
                     .find(|contact| contact.peer_id == peer_id)
-                    .map(|contact| (contact.local.edge, contact.fallback))
+                    .map(|contact| (contact.here_edge, contact.is_fallback))
             };
             assert_eq!(edge_of("peer-placed"), Some((PeerEdge::Right, false)));
             assert_eq!(edge_of("peer-y"), Some((PeerEdge::Left, true)));
@@ -232,13 +197,11 @@ mod tests {
     #[test]
     fn placed_contact_wins_over_fallback_on_a_shared_edge() {
         let state = LayoutState::default();
-        let placed_span = EdgeSpanBp {
-            edge: PeerEdge::Right,
+        let placed_span = CrossingSpan {
             start_bp: 0,
             end_bp: 6_000,
         };
-        let full_span = EdgeSpanBp {
-            edge: PeerEdge::Right,
+        let full_span = CrossingSpan {
             start_bp: 0,
             end_bp: 10_000,
         };
@@ -246,16 +209,20 @@ mod tests {
             super::RuntimeContact {
                 peer_id: "peer-fallback".to_string(),
                 addr: addr(5001),
-                local: full_span,
-                remote: full_span,
-                fallback: true,
+                here_edge: PeerEdge::Right,
+                peer_edge: PeerEdge::Left,
+                here_span: full_span,
+                peer_span: full_span,
+                is_fallback: true,
             },
             super::RuntimeContact {
                 peer_id: "peer-placed".to_string(),
                 addr: addr(5002),
-                local: placed_span,
-                remote: placed_span,
-                fallback: false,
+                here_edge: PeerEdge::Right,
+                peer_edge: PeerEdge::Left,
+                here_span: placed_span,
+                peer_span: placed_span,
+                is_fallback: false,
             },
         ]);
 
@@ -274,17 +241,17 @@ mod tests {
         let contact = super::RuntimeContact {
             peer_id: "peer".to_string(),
             addr: "127.0.0.1:5001".parse().expect("valid addr"),
-            local: EdgeSpanBp {
-                edge: PeerEdge::Right,
+            here_edge: PeerEdge::Right,
+            peer_edge: PeerEdge::Left,
+            here_span: CrossingSpan {
                 start_bp: 0,
                 end_bp: 10_000,
             },
-            remote: EdgeSpanBp {
-                edge: PeerEdge::Left,
+            peer_span: CrossingSpan {
                 start_bp: 0,
                 end_bp: 10_000,
             },
-            fallback: false,
+            is_fallback: false,
         };
 
         state.replace(vec![contact.clone()]);
@@ -295,32 +262,34 @@ mod tests {
     #[test]
     fn contact_for_position_chooses_matching_runtime_contact() {
         let state = LayoutState::default();
-        let resolved = ResolvedLayout::new(vec![
-            LayoutContact {
+        let resolved = ContactList::new(vec![
+            CrossingContact {
                 peer_id: "peer-top".to_string(),
-                local: EdgeSpanBp {
-                    edge: PeerEdge::Right,
+                here_edge: PeerEdge::Right,
+                peer_edge: PeerEdge::Left,
+                here_span: CrossingSpan {
                     start_bp: 0,
                     end_bp: 4_000,
                 },
-                remote: EdgeSpanBp {
-                    edge: PeerEdge::Left,
+                peer_span: CrossingSpan {
                     start_bp: 0,
                     end_bp: 5_000,
                 },
+                is_fallback: false,
             },
-            LayoutContact {
+            CrossingContact {
                 peer_id: "peer-bottom".to_string(),
-                local: EdgeSpanBp {
-                    edge: PeerEdge::Right,
+                here_edge: PeerEdge::Right,
+                peer_edge: PeerEdge::Left,
+                here_span: CrossingSpan {
                     start_bp: 4_000,
                     end_bp: 10_000,
                 },
-                remote: EdgeSpanBp {
-                    edge: PeerEdge::Left,
+                peer_span: CrossingSpan {
                     start_bp: 2_000,
                     end_bp: 10_000,
                 },
+                is_fallback: false,
             },
         ]);
         let peer_addrs = HashMap::from([
@@ -333,15 +302,7 @@ mod tests {
                 "127.0.0.1:5002".parse().expect("valid addr"),
             ),
         ]);
-        let fallback_edges = HashMap::from([
-            ("peer-top".to_string(), PeerEdge::Right),
-            ("peer-bottom".to_string(), PeerEdge::Right),
-        ]);
-        state.replace(runtime_contacts_for_peers(
-            &resolved,
-            &peer_addrs,
-            &fallback_edges,
-        ));
+        state.replace(runtime_contacts_for_peers(&resolved, &peer_addrs));
 
         let top = state
             .contact_for_position(PeerEdge::Right, 2_500)

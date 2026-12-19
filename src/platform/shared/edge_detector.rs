@@ -109,7 +109,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use super::EdgeDwell;
-    use crate::core::layout::EdgeSpanBp;
+    use crate::core::layout::CrossingSpan;
     use crate::platform::PeerEdge;
     use crate::platform::shared::layout_state::{OutboundTarget, RuntimeContact};
 
@@ -122,22 +122,17 @@ mod tests {
             contact: RuntimeContact {
                 peer_id: "peer".to_string(),
                 addr,
-                local: EdgeSpanBp {
-                    edge,
+                here_edge: edge,
+                peer_edge: edge.opposite(),
+                here_span: CrossingSpan {
                     start_bp: 0,
                     end_bp: 10_000,
                 },
-                remote: EdgeSpanBp {
-                    edge: match edge {
-                        PeerEdge::Left => PeerEdge::Right,
-                        PeerEdge::Right => PeerEdge::Left,
-                        PeerEdge::Top => PeerEdge::Bottom,
-                        PeerEdge::Bottom => PeerEdge::Top,
-                    },
+                peer_span: CrossingSpan {
                     start_bp: 0,
                     end_bp: 10_000,
                 },
-                fallback: false,
+                is_fallback: false,
             },
         }
     }

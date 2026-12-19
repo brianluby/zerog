@@ -1,14 +1,14 @@
 import { createLayoutInteraction } from "./layoutInteraction.js";
 import {
   buildConfigPayload,
-  createLayoutModel,
+  buildShownDisplays,
   updateConfigPlacement,
 } from "./layoutModel.js";
 import { createLayoutRenderer } from "./layoutRenderer.js";
 
 const CONFIG_SAVE_DEBOUNCE_MS = 250;
 
-export function createLayoutController({
+export function createArrangementEditor({
   state,
   ui,
   perfLog,
@@ -19,7 +19,7 @@ export function createLayoutController({
   onDragEnd,
 }) {
   function getLayoutModel() {
-    const model = createLayoutModel(state.config, state.peers, state.status);
+    const model = buildShownDisplays(state.config, state.peers, state.status);
     saveRepairedPlacements(model);
     return model;
   }

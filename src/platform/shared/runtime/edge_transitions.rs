@@ -1,6 +1,6 @@
 //! Mouse edge transition handlers for local movement events.
 
-use crate::core::layout::map_position_bp;
+
 use crate::events::{Event, MotionCheckpoint};
 use crate::platform::PeerEdge;
 use tracing::{debug, info, trace, warn};
@@ -145,14 +145,14 @@ fn begin_handoff(
     return_motion: Option<MotionCheckpoint>,
 ) -> Option<HandoffContext> {
     let contact = target.contact;
-    let edge = contact.local.edge;
+    let edge = contact.here_edge;
     let edge_bp = edge_position_bp_from_bounds(
         edge,
         topology.virtual_bounds,
         source_position.0,
         source_position.1,
     );
-    let receiver_position_bp = map_position_bp(edge_bp, contact.local, contact.remote);
+    let receiver_position_bp = contact.here_span.remap_into(edge_bp, &contact.peer_span);
     let motion_session_id = ctx.network.next_motion_session_id();
     ctx.network
         .start_outbound_input(contact.addr, motion_session_id);
@@ -209,10 +209,10 @@ fn begin_handoff(
         source_x = source_position.0,
         source_y = source_position.1,
         receiver_position_bp,
-        contact_local_start_bp = contact.local.start_bp,
-        contact_local_end_bp = contact.local.end_bp,
-        contact_remote_start_bp = contact.remote.start_bp,
-        contact_remote_end_bp = contact.remote.end_bp,
+        contact_local_start_bp = contact.here_span.start_bp,
+        contact_local_end_bp = contact.here_span.end_bp,
+        contact_remote_start_bp = contact.peer_span.start_bp,
+        contact_remote_end_bp = contact.peer_span.end_bp,
         topology_signature = topology.signature,
         topology_x = topology.virtual_bounds.x,
         topology_y = topology.virtual_bounds.y,
@@ -243,14 +243,14 @@ fn request_redirect(
         return;
     }
     let contact = &target.contact;
-    let edge = contact.local.edge;
+    let edge = contact.here_edge;
     let edge_bp = edge_position_bp_from_bounds(
         edge,
         topology.virtual_bounds,
         source_position.0,
         source_position.1,
     );
-    let receiver_position_bp = map_position_bp(edge_bp, contact.local, contact.remote);
+    let receiver_position_bp = contact.here_span.remap_into(edge_bp, &contact.peer_span);
     let request = Event::RedirectControl {
         target_peer_id: contact.peer_id.clone(),
         edge,

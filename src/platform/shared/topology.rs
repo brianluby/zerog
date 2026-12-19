@@ -13,7 +13,7 @@
 //! The hysteresis prevents rapid back-and-forth transitions when the cursor
 //! is near the edge.
 
-use crate::core::layout::EdgeSpanBp;
+use crate::core::layout::CrossingSpan;
 use crate::platform::{DisplayBounds, DisplayManager, PeerEdge};
 use anyhow::Result;
 
@@ -218,20 +218,21 @@ pub(crate) fn reentry_point_from_virtual(
 }
 
 pub(crate) fn edge_point_from_contact_span_bp(
-    span: EdgeSpanBp,
+    edge: PeerEdge,
+    span: CrossingSpan,
     topology: &DisplayTopology,
     position_bp: u16,
 ) -> (i32, i32) {
     let bounds = topology.virtual_bounds;
-    let axis = edge_axis_from_span(span, position_bp, bounds);
-    let target_display = best_display_at_edge(span.edge, topology, axis);
+    let axis = edge_axis_from_span(edge, span, position_bp, bounds);
+    let target_display = best_display_at_edge(edge, topology, axis);
     let min_x = target_display.x as f64;
     let min_y = target_display.y as f64;
     let max_x = target_display.x as f64 + target_display.width as f64 - 1.0;
     let max_y = target_display.y as f64 + target_display.height as f64 - 1.0;
     let offset = ENTRY_OFFSET_PX;
 
-    match span.edge {
+    match edge {
         PeerEdge::Left => (
             (min_x + offset).round() as i32,
             axis.clamp(min_y, max_y).round() as i32,
@@ -251,8 +252,13 @@ pub(crate) fn edge_point_from_contact_span_bp(
     }
 }
 
-fn edge_axis_from_span(span: EdgeSpanBp, position_bp: u16, bounds: DisplayBounds) -> f64 {
-    let (origin, size) = match span.edge {
+fn edge_axis_from_span(
+    edge: PeerEdge,
+    span: CrossingSpan,
+    position_bp: u16,
+    bounds: DisplayBounds,
+) -> f64 {
+    let (origin, size) = match edge {
         PeerEdge::Left | PeerEdge::Right => (bounds.y, bounds.height),
         PeerEdge::Top | PeerEdge::Bottom => (bounds.x, bounds.width),
     };
@@ -506,7 +512,7 @@ mod tests {
         edge_point_from_contact_span_bp, find_display_at_edge, is_within_edge_buffer,
         reentry_point_from_virtual,
     };
-    use crate::core::layout::EdgeSpanBp;
+    use crate::core::layout::CrossingSpan;
     use crate::platform::{DisplayBounds, PeerEdge};
 
     #[test]
@@ -915,22 +921,21 @@ mod tests {
             },
             signature: 1,
         };
-        let span = EdgeSpanBp {
-            edge: PeerEdge::Left,
+        let span = CrossingSpan {
             start_bp: 2_000,
             end_bp: 6_000,
         };
 
         assert_eq!(
-            edge_point_from_contact_span_bp(span, &topology, span.start_bp),
+            edge_point_from_contact_span_bp(PeerEdge::Left, span, &topology, span.start_bp),
             (108, 90)
         );
         assert_eq!(
-            edge_point_from_contact_span_bp(span, &topology, 4_000),
+            edge_point_from_contact_span_bp(PeerEdge::Left, span, &topology, 4_000),
             (108, 131)
         );
         assert_eq!(
-            edge_point_from_contact_span_bp(span, &topology, span.end_bp),
+            edge_point_from_contact_span_bp(PeerEdge::Left, span, &topology, span.end_bp),
             (108, 170)
         );
     }

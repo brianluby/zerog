@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use crate::core::layout::EdgeSpanBp;
+use crate::core::layout::CrossingSpan;
 use crate::platform::{DisplayBounds, PeerEdge};
 
 use super::edge_detector::EdgeDwell;
@@ -68,17 +68,17 @@ impl EdgeProbe {
             contact: RuntimeContact {
                 peer_id: "probe".to_string(),
                 addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), edge as u16),
-                local: EdgeSpanBp {
-                    edge,
+                here_edge: edge,
+                peer_edge: edge.opposite(),
+                here_span: CrossingSpan {
                     start_bp: 0,
                     end_bp: 10_000,
                 },
-                remote: EdgeSpanBp {
-                    edge,
+                peer_span: CrossingSpan {
                     start_bp: 0,
                     end_bp: 10_000,
                 },
-                fallback: false,
+                is_fallback: false,
             },
         });
         let result = self.dwell.check(detected, sample_us, 0);
