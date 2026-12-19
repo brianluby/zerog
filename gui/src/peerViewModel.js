@@ -1,10 +1,11 @@
-export function getPeerRowKey(peer) {
-  return String(peer?.peer_id ?? "").trim().toLowerCase();
+// Canonical peer identity everywhere in the GUI: trimmed, lowercased id.
+export function normalizePeerId(peerId) {
+  return String(peerId ?? "").trim().toLowerCase();
 }
 
 export function getPeerDisplayName(peer, peers = []) {
   const name = String(peer?.name ?? "").trim();
-  const peerId = getPeerRowKey(peer);
+  const peerId = normalizePeerId(peer?.peer_id);
   if (!name) {
     return peerId || "Unknown";
   }
@@ -29,8 +30,8 @@ export function isPeerConnected(peer, status) {
   }
 
   const connectedPeers = status?.connected_peers ?? [];
-  const peerId = getPeerRowKey(peer);
-  return connectedPeers.some((candidate) => getPeerRowKey(candidate) === peerId);
+  const peerId = normalizePeerId(peer?.peer_id);
+  return connectedPeers.some((candidate) => normalizePeerId(candidate?.peer_id) === peerId);
 }
 
 export function isPeerPaired(peer, config) {
@@ -40,7 +41,7 @@ export function isPeerPaired(peer, config) {
   if (typeof peer?.paired === "boolean") {
     return peer.paired;
   }
-  const peerId = getPeerRowKey(peer);
+  const peerId = normalizePeerId(peer?.peer_id);
   if (!peerId) {
     return false;
   }
@@ -74,8 +75,8 @@ export function getPeerStatusLabel(peer, status) {
   }
 
   const incomingConnections = status?.incoming_connections ?? [];
-  const peerId = getPeerRowKey(peer);
-  const incoming = incomingConnections.some((candidate) => getPeerRowKey(candidate) === peerId);
+  const peerId = normalizePeerId(peer?.peer_id);
+  const incoming = incomingConnections.some((candidate) => normalizePeerId(candidate?.peer_id) === peerId);
 
   if (incoming) {
     return "Incoming";
@@ -125,12 +126,12 @@ export function isPeerConnectable(peer, status) {
     return true;
   }
 
-  const peerId = getPeerRowKey(peer);
+  const peerId = normalizePeerId(peer?.peer_id);
   const connectedPeers = status?.connected_peers ?? [];
   const incomingConnections = status?.incoming_connections ?? [];
   const activeSession =
-    connectedPeers.some((candidate) => getPeerRowKey(candidate) === peerId) ||
-    incomingConnections.some((candidate) => getPeerRowKey(candidate) === peerId);
+    connectedPeers.some((candidate) => normalizePeerId(candidate?.peer_id) === peerId) ||
+    incomingConnections.some((candidate) => normalizePeerId(candidate?.peer_id) === peerId);
 
   if (activeSession) {
     return true;

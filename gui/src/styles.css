@@ -1688,7 +1688,6 @@ body.platform-linux .window-controls {
   border-radius: 12px;
   border: 1px solid var(--accent);
   background: rgba(99, 102, 241, 0.12);
-  color: var(--text-bright);
   font-size: 0.88rem;
   display: flex;
   align-items: center;
@@ -1747,7 +1746,6 @@ body.platform-linux .window-controls {
 
 .btn-icon:hover {
   background: rgba(255, 255, 255, 0.1);
-  color: var(--text-bright);
 }
 
 .about-card {

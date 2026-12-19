@@ -1,11 +1,11 @@
 import { createArrangementEditor } from "./layoutDiagram.js";
 import { createConfigSaveQueue } from "./configSaveQueue.js";
 import { renderPeerList } from "./peerList.js";
-import { formatPairingCode, formatPeerPlatformLabel, getLegacyIssueMessages } from "./peerViewModel.js";
+import { formatPairingCode, formatPeerPlatformLabel, getLegacyIssueMessages, normalizePeerId } from "./peerViewModel.js";
 import { clientToSvgPoint } from "./layoutInteraction.js";
 import { enhanceSelect } from "./customSelect.js";
 
-function invoke(command, payload) {
+function invokeCommand(command, payload) {
   const fn = window.__TAURI__?.core?.invoke;
   if (!fn) {
     throw new Error(`Tauri invoke unavailable: ${command}`);
@@ -13,7 +13,7 @@ function invoke(command, payload) {
   return fn(command, payload);
 }
 
-function listen(event, handler) {
+function listenEvent(event, handler) {
   const fn = window.__TAURI__?.event?.listen;
   if (!fn) {
     return Promise.resolve(() => {});
@@ -211,15 +211,13 @@ function bindElements() {
   ui.autoUpdateToggle = document.querySelector("#auto-update-toggle");
   ui.aboutAppVersion = document.querySelector("#about-app-version");
 
-  try {
-    const storedAuto = localStorage.getItem("zerog_auto_update");
-    if (storedAuto !== null) {
-      state.updater.autoUpdateEnabled = storedAuto === "true";
-      if (ui.autoUpdateToggle) {
-        ui.autoUpdateToggle.checked = state.updater.autoUpdateEnabled;
-      }
+  const storedAuto = readLocalPref("zerog_auto_update", null);
+  if (storedAuto !== null) {
+    state.updater.autoUpdateEnabled = storedAuto === "true";
+    if (ui.autoUpdateToggle) {
+      ui.autoUpdateToggle.checked = state.updater.autoUpdateEnabled;
     }
-  } catch (_e) {}
+  }
 
   const activePane = Array.from(ui.tabPanes).find((pane) =>
     pane.classList.contains("tab-pane--active"),
@@ -227,16 +225,16 @@ function bindElements() {
   state.activeTab = activePane?.id ?? "tab-main";
 }
 
-function showError(message) {
+function showErrorBanner(message) {
   console.error("[GUI ERROR]", message);
-  invoke("report_gui_error", { message }).catch((error) => {
+  invokeCommand("report_gui_error", { message }).catch((error) => {
     console.error("[GUI ERROR LOGGING FAILED]", error);
   });
   ui.errorBanner.textContent = message;
   ui.errorBanner.hidden = false;
 }
 
-function clearError() {
+function clearErrorBanner() {
   ui.errorBanner.hidden = true;
   ui.errorBanner.textContent = "";
 }
@@ -277,7 +275,7 @@ async function invokeTimed(
   warnThresholdMs = PERF_WARN_COMMAND_MS,
 ) {
   const start = performance.now();
-  const result = await invoke(command, payload);
+  const result = await invokeCommand(command, payload);
   const durationMs = performance.now() - start;
 
   if (durationMs >= warnThresholdMs) {
@@ -338,15 +336,11 @@ function setupLongTaskProbe() {
   }
 }
 
-function normalizePeerKey(peerId) {
-  return String(peerId ?? "").trim().toLowerCase();
-}
-
 // Marks a peer action as in flight so rapid clicks (button mashing) cannot
-// dispatch duplicate backend commands. Returns the normalized peer key, or
+// dispatch duplicate backend commands. Returns the normalized peer id, or
 // null when the action should be ignored.
 function beginPeerAction(peerId) {
-  const normalized = normalizePeerKey(peerId);
+  const normalized = normalizePeerId(peerId);
   if (!normalized || state.peerActionsInFlight.has(normalized)) {
     return null;
   }
@@ -354,109 +348,60 @@ function beginPeerAction(peerId) {
   return normalized;
 }
 
-async function handleConnectPeer(peerId) {
+function findPeerById(peerId) {
+  if (!Array.isArray(state.peers)) {
+    return null;
+  }
+  return (
+    state.peers.find((peer) => normalizePeerId(peer?.peer_id) === peerId) ??
+    null
+  );
+}
+
+const PEER_ACTION_COMMANDS = {
+  connect: "accept_connection",
+  disconnect: "reject_connection",
+  cancel: "cancel_connection",
+  forget: "unpair_peer",
+};
+
+// One dispatch for every peer-row button: run the action's command, apply its
+// local optimistic update, then re-render from the returned status (or from
+// the locally updated snapshot when the command returns none).
+async function onPeerRowAction(peerId, action) {
+  const command = PEER_ACTION_COMMANDS[action];
+  if (!command) {
+    return;
+  }
   const normalized = beginPeerAction(peerId);
   if (!normalized) {
     return;
   }
   try {
-    const status = await invokeTimed("accept_connection", { peerId });
-    if (Array.isArray(state.peers)) {
-      const match = state.peers.find((p) => normalizePeerKey(p?.peer_id) === normalized);
+    const status = await invokeTimed(command, { peerId });
+    const match = findPeerById(normalized);
+    if (action === "connect") {
       if (match) {
         match.connection_status = "connecting";
       }
-    }
-    if (status) {
-      renderStatus(status);
-    } else {
-      renderPeerListView(state.peers);
-      if (isStatusTabActive() && !state.layoutDrag) {
-        layoutController?.renderLayoutDiagram();
-      }
-    }
-  } catch (error) {
-    showError(error?.message ?? String(error));
-  } finally {
-    state.peerActionsInFlight.delete(normalized);
-  }
-}
-
-async function handleDisconnectPeer(peerId) {
-  const normalized = beginPeerAction(peerId);
-  if (!normalized) {
-    return;
-  }
-  try {
-    const status = await invokeTimed("reject_connection", { peerId });
-    if (Array.isArray(state.peers)) {
-      const match = state.peers.find((p) => normalizePeerKey(p?.peer_id) === normalized);
+    } else if (action === "disconnect" || action === "cancel") {
       if (match) {
         match.connected = false;
         match.connection_status = "disconnected";
       }
-    }
-    if (status) {
-      renderStatus(status);
-    } else {
-      renderPeerListView(state.peers);
-      if (isStatusTabActive() && !state.layoutDrag) {
-        layoutController?.renderLayoutDiagram();
+      if (
+        action === "cancel" &&
+        currentPairingPeerId &&
+        normalizePeerId(currentPairingPeerId) === normalized
+      ) {
+        hidePairingDialog();
       }
-    }
-  } catch (error) {
-    showError(error?.message ?? String(error));
-  } finally {
-    state.peerActionsInFlight.delete(normalized);
-  }
-}
-
-async function handleCancelPeer(peerId) {
-  const normalized = beginPeerAction(peerId);
-  if (!normalized) {
-    return;
-  }
-  try {
-    const status = await invokeTimed("cancel_connection", { peerId });
-    if (Array.isArray(state.peers)) {
-      const match = state.peers.find((p) => normalizePeerKey(p?.peer_id) === normalized);
-      if (match) {
-        match.connected = false;
-        match.connection_status = "disconnected";
+    } else if (action === "forget") {
+      if (state.config && Array.isArray(state.config.paired_peers)) {
+        state.config.paired_peers = state.config.paired_peers.filter(
+          (id) => normalizePeerId(id) !== normalized,
+        );
       }
-    }
-    if (currentPairingPeerId && normalizePeerKey(currentPairingPeerId) === normalized) {
-      hidePairingDialog();
-    }
-    if (status) {
-      renderStatus(status);
-    } else {
-      renderPeerListView(state.peers);
-      if (isStatusTabActive() && !state.layoutDrag) {
-        layoutController?.renderLayoutDiagram();
-      }
-    }
-  } catch (error) {
-    showError(error?.message ?? String(error));
-  } finally {
-    state.peerActionsInFlight.delete(normalized);
-  }
-}
-
-async function handleUnpairPeer(peerId) {
-  const normalized = beginPeerAction(peerId);
-  if (!normalized) {
-    return;
-  }
-  try {
-    const status = await invokeTimed("unpair_peer", { peerId });
-    if (state.config && Array.isArray(state.config.paired_peers)) {
-      state.config.paired_peers = state.config.paired_peers.filter(
-        (id) => normalizePeerKey(id) !== normalized,
-      );
-    }
-    if (Array.isArray(state.peers)) {
-      const match = state.peers.find((p) => normalizePeerKey(p?.peer_id) === normalized);
       if (match) {
         match.paired = false;
         match.connected = false;
@@ -472,7 +417,7 @@ async function handleUnpairPeer(peerId) {
       }
     }
   } catch (error) {
-    showError(error?.message ?? String(error));
+    showErrorBanner(error?.message ?? String(error));
   } finally {
     state.peerActionsInFlight.delete(normalized);
   }
@@ -485,10 +430,7 @@ function renderPeerListView(peers) {
     ui,
     isStatusTabActive,
     appendEmptyPeerMessage,
-    onConnectPeer: handleConnectPeer,
-    onDisconnectPeer: handleDisconnectPeer,
-    onUnpairPeer: handleUnpairPeer,
-    onCancelPeer: handleCancelPeer,
+    onPeerAction: onPeerRowAction,
   });
 }
 
@@ -566,7 +508,7 @@ function isHostLinux() {
   );
 }
 
-function getActiveModifierValue(keyId, config, isMac) {
+function getActiveModifierValue(keyId, config) {
   if (config?.modifier_mapping) {
     if (config.modifier_mapping[keyId]) {
       return config.modifier_mapping[keyId];
@@ -585,23 +527,13 @@ function getActiveModifierValue(keyId, config, isMac) {
     config?.swap_alt_cmd !== undefined
       ? Boolean(config.swap_alt_cmd)
       : true;
-  if (isMac) {
-    if (keyId === "left_alt" || keyId === "right_alt") {
-      return isSwapped ? "meta" : "alt";
-    }
-    if (keyId === "left_meta" || keyId === "right_meta") {
-      return isSwapped ? "alt" : "meta";
-    }
-    return "ctrl";
-  } else {
-    if (keyId === "left_alt" || keyId === "right_alt") {
-      return isSwapped ? "meta" : "alt";
-    }
-    if (keyId === "left_meta" || keyId === "right_meta") {
-      return isSwapped ? "alt" : "meta";
-    }
-    return "ctrl";
+  if (keyId === "left_alt" || keyId === "right_alt") {
+    return isSwapped ? "meta" : "alt";
   }
+  if (keyId === "left_meta" || keyId === "right_meta") {
+    return isSwapped ? "alt" : "meta";
+  }
+  return "ctrl";
 }
 
 function getModifierTargetLabel(targetValue, isMac) {
@@ -630,13 +562,8 @@ function getModifierTargetLabel(targetValue, isMac) {
   }
 }
 
-function renderKeyboardStrip(config) {
-  if (!ui.keyboardStripContainer) {
-    return;
-  }
-
-  const isMac = isHostMac();
-  const keys = isMac
+function modifierKeys(isMac) {
+  return isMac
     ? [
         { id: "left_ctrl", local: "Control ⌃", options: ["ctrl", "alt", "meta"] },
         { id: "left_alt", local: "Option ⌥", options: ["alt", "meta", "ctrl"] },
@@ -647,11 +574,20 @@ function renderKeyboardStrip(config) {
         { id: "left_meta", local: "Win / Super ⊞", options: ["meta", "alt", "ctrl"] },
         { id: "left_alt", local: "Alt", options: ["alt", "meta", "ctrl"] },
       ];
+}
+
+function renderKeyboardStrip(config) {
+  if (!ui.keyboardStripContainer) {
+    return;
+  }
+
+  const isMac = isHostMac();
+  const keys = modifierKeys(isMac);
 
   ui.keyboardStripContainer.innerHTML = "";
 
   keys.forEach((key) => {
-    const currentVal = getActiveModifierValue(key.id, config, isMac);
+    const currentVal = getActiveModifierValue(key.id, config);
     const targetLabel = getModifierTargetLabel(currentVal, isMac);
 
     const btn = document.createElement("button");
@@ -685,25 +621,31 @@ function renderKeyboardStrip(config) {
     btn.appendChild(targetSpan);
 
     btn.addEventListener("click", () => {
-      handleKeycapClick(key.id, key.options, isMac);
+      cycleModifierKeycap(key.id);
     });
 
     ui.keyboardStripContainer.appendChild(btn);
   });
 }
 
-function handleKeycapClick(keyId, options, isMac) {
+function cycleModifierKeycap(keyId) {
+  const isMac = isHostMac();
+  const key = modifierKeys(isMac).find((candidate) => candidate.id === keyId);
+  if (!key) {
+    return;
+  }
+  const options = key.options;
   if (!state.config) {
     state.config = {};
   }
-  const currentVal = getActiveModifierValue(keyId, state.config, isMac);
+  const currentVal = getActiveModifierValue(keyId, state.config);
   const currentIndex = options.indexOf(currentVal);
   const nextVal = options[(currentIndex + 1) % options.length];
 
   if (!state.config.modifier_mapping) {
-    const ctrlVal = getActiveModifierValue("left_ctrl", state.config, isMac);
-    const altVal = getActiveModifierValue("left_alt", state.config, isMac);
-    const metaVal = getActiveModifierValue("left_meta", state.config, isMac);
+    const ctrlVal = getActiveModifierValue("left_ctrl", state.config);
+    const altVal = getActiveModifierValue("left_alt", state.config);
+    const metaVal = getActiveModifierValue("left_meta", state.config);
     state.config.modifier_mapping = {
       left_ctrl: ctrlVal,
       left_alt: altVal,
@@ -728,7 +670,7 @@ function handleKeycapClick(keyId, options, isMac) {
   state.config.swap_alt_cmd = leftAlt === "meta" && leftMeta === "alt";
 
   renderKeyboardStrip(state.config);
-  markConfigEdited();
+  markConfigDirty();
   requestConfigSave();
 }
 
@@ -818,12 +760,12 @@ function getStatusFromEventPayload(payload) {
 }
 
 async function setupPeerEventListener() {
-  if (peerEventListenerRegistered || typeof listen !== "function") {
+  if (peerEventListenerRegistered || typeof listenEvent !== "function") {
     return;
   }
 
   try {
-    const unlisten = await listen("peers-updated", (event) => {
+    const unlisten = await listenEvent("peers-updated", (event) => {
       const peers = getPeersFromEventPayload(event?.payload);
       if (!peers) {
         return;
@@ -831,7 +773,7 @@ async function setupPeerEventListener() {
 
       state.peerRevision += 1;
       renderPeerListView(peers);
-      clearError();
+      clearErrorBanner();
       if (isStatusTabActive() && !state.layoutDrag) {
         layoutController?.renderLayoutDiagram();
       }
@@ -843,25 +785,25 @@ async function setupPeerEventListener() {
   }
 }
 
-function markConfigEdited() {
+function markConfigDirty() {
   state.configRevision += 1;
   state.configDirty = true;
 }
 
 async function setupStatusEventListener() {
-  if (statusEventListenerRegistered || typeof listen !== "function") {
+  if (statusEventListenerRegistered || typeof listenEvent !== "function") {
     return;
   }
 
   try {
-    const unlisten = await listen("status-updated", (event) => {
+    const unlisten = await listenEvent("status-updated", (event) => {
       const status = getStatusFromEventPayload(event?.payload);
       if (!status) {
         return;
       }
 
       renderStatus(status);
-      clearError();
+      clearErrorBanner();
     });
     eventUnlisteners.set("status-updated", unlisten);
     statusEventListenerRegistered = true;
@@ -875,7 +817,7 @@ async function setupConfigSyncListener() {
     return;
   }
 
-  if (typeof listen !== "function") {
+  if (typeof listenEvent !== "function") {
     console.warn(
       "[GUI] Event listener API unavailable; config sync will not work",
     );
@@ -883,7 +825,7 @@ async function setupConfigSyncListener() {
   }
 
   try {
-    const unlisten = await listen("config-sync-received", (event) => {
+    const unlisten = await listenEvent("config-sync-received", (event) => {
       const config = getConfigFromSyncEventPayload(event?.payload);
       if (!config) {
         return;
@@ -913,27 +855,27 @@ async function setupPairingEventListener() {
     return;
   }
 
-  if (typeof listen !== "function") {
+  if (typeof listenEvent !== "function") {
     return;
   }
 
   try {
-    const unlistenReq = await listen("pairing-requested", (event) => {
+    const unlistenReq = await listenEvent("pairing-requested", (event) => {
       const payload = event?.payload;
       if (!payload?.peer_id) {
         return;
       }
-      showPairingDialog(
-        payload.peer_id,
-        payload.name,
-        payload.platform,
-        payload.code,
-        payload.can_respond,
-      );
+      showPairingRequest({
+        peerId: payload.peer_id,
+        name: payload.name,
+        platform: payload.platform,
+        code: payload.code,
+        canRespond: payload.can_respond,
+      });
     });
     eventUnlisteners.set("pairing-requested", unlistenReq);
 
-    const unlistenRes = await listen("pairing-resolved", (event) => {
+    const unlistenRes = await listenEvent("pairing-resolved", (event) => {
       const payload = event?.payload;
       if (payload?.peer_id && payload.peer_id === currentPairingPeerId) {
         hidePairingDialog();
@@ -946,7 +888,7 @@ async function setupPairingEventListener() {
   }
 }
 
-function showPairingDialog(peerId, name, platform, code, canRespond) {
+function showPairingRequest({ peerId, name, platform, code, canRespond }) {
   currentPairingPeerId = peerId;
   currentPairingCanRespond = canRespond !== false;
   const dialog = ui.pairingDialog ?? document.querySelector("#pairing-dialog");
@@ -1027,45 +969,30 @@ function hidePairingDialog() {
   }
 }
 
-async function handleApprovePairing() {
+// Allow hides the dialog first, then invokes; Block/Esc do the same with reject.
+async function respondToPairing(allow) {
   if (!currentPairingPeerId) {
     return;
   }
   const peerId = currentPairingPeerId;
   hidePairingDialog();
   try {
-    const status = await invokeTimed("approve_pairing", { peerId });
+    const status = await invokeTimed(allow ? "approve_pairing" : "reject_pairing", { peerId });
     if (status) {
       renderStatus(status);
     }
   } catch (error) {
-    showError(error?.message ?? String(error));
+    showErrorBanner(error?.message ?? String(error));
   }
 }
 
-async function handleRejectPairing() {
+async function cancelPairingRequest() {
   if (!currentPairingPeerId) {
     return;
   }
   const peerId = currentPairingPeerId;
   hidePairingDialog();
-  try {
-    const status = await invokeTimed("reject_pairing", { peerId });
-    if (status) {
-      renderStatus(status);
-    }
-  } catch (error) {
-    showError(error?.message ?? String(error));
-  }
-}
-
-async function handleCancelPairing() {
-  if (!currentPairingPeerId) {
-    return;
-  }
-  const peerId = currentPairingPeerId;
-  hidePairingDialog();
-  await handleCancelPeer(peerId);
+  await onPeerRowAction(peerId, "cancel");
 }
 
 function handlePairingDialogCancel(event) {
@@ -1075,35 +1002,35 @@ function handlePairingDialogCancel(event) {
     return;
   }
   event?.preventDefault?.();
-  const peerId = currentPairingPeerId;
-  const wasOutbound = !currentPairingCanRespond;
-  hidePairingDialog();
-  if (wasOutbound) {
-    handleCancelPeer(peerId);
+  if (!currentPairingCanRespond) {
+    void cancelPairingRequest();
   } else {
-    invokeTimed("reject_pairing", { peerId })
-      .then((status) => {
-        if (status) {
-          renderStatus(status);
-        }
-      })
-      .catch((error) => showError(error?.message ?? String(error)));
+    void respondToPairing(false);
+  }
+}
+
+// The two webview-only prefs (never written into the config document).
+function readLocalPref(key, fallback) {
+  try {
+    return window.localStorage?.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalPref(key, value) {
+  try {
+    window.localStorage?.setItem(key, value);
+  } catch {
   }
 }
 
 function isAutoAcceptFilesEnabled() {
-  try {
-    return window.localStorage?.getItem(AUTO_ACCEPT_FILES_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return readLocalPref(AUTO_ACCEPT_FILES_KEY, "0") === "1";
 }
 
 function setAutoAcceptFilesEnabled(enabled) {
-  try {
-    window.localStorage?.setItem(AUTO_ACCEPT_FILES_KEY, enabled ? "1" : "0");
-  } catch {
-  }
+  writeLocalPref(AUTO_ACCEPT_FILES_KEY, enabled ? "1" : "0");
 }
 
 function formatBytes(bytes) {
@@ -1200,7 +1127,7 @@ function createTransferCenterItem(transfer) {
       try {
         await openTransferLocation(transfer.saved_path, transfer.file_count ?? 1);
       } catch (error) {
-        showError(error?.message ?? String(error));
+        showErrorBanner(error?.message ?? String(error));
       }
     });
     item.appendChild(openButton);
@@ -1464,7 +1391,7 @@ async function handleFileDrop(paths, position) {
   const fileLabel = count === 1 ? paths[0].split(/[\\/]/).pop() : label;
 
   try {
-    const manifest = await invoke("start_file_transfer", {
+    const manifest = await invokeCommand("start_file_transfer", {
       paths,
       targetPeerId,
     });
@@ -1495,7 +1422,7 @@ async function handleFileDrop(paths, position) {
       percent: 0,
     });
   } catch (err) {
-    showError(unwrapCommandError(err));
+    showErrorBanner(unwrapErrorMessage(err));
   }
 }
 
@@ -1535,15 +1462,15 @@ async function setupFileDropListeners() {
     }
   };
 
-  if (typeof listen === "function") {
+  if (typeof listenEvent === "function") {
     try {
-      const unlistenOver = await listen("tauri://drag-over", onOver);
+      const unlistenOver = await listenEvent("tauri://drag-over", onOver);
       eventUnlisteners.set("tauri://drag-over", unlistenOver);
-      const unlistenEnter = await listen("tauri://drag-enter", onOver);
+      const unlistenEnter = await listenEvent("tauri://drag-enter", onOver);
       eventUnlisteners.set("tauri://drag-enter", unlistenEnter);
-      const unlistenLeave = await listen("tauri://drag-leave", onLeave);
+      const unlistenLeave = await listenEvent("tauri://drag-leave", onLeave);
       eventUnlisteners.set("tauri://drag-leave", unlistenLeave);
-      const unlistenDrop = await listen("tauri://drag-drop", onDrop);
+      const unlistenDrop = await listenEvent("tauri://drag-drop", onDrop);
       eventUnlisteners.set("tauri://drag-drop", unlistenDrop);
       fileDropListenerRegistered = true;
       return;
@@ -1572,12 +1499,12 @@ async function setupFileDropListeners() {
 }
 
 async function setupFileTransferListeners() {
-  if (fileTransferListenerRegistered || typeof listen !== "function") {
+  if (fileTransferListenerRegistered || typeof listenEvent !== "function") {
     return;
   }
 
   try {
-    const unlistenOffer = await listen("file-transfer-offer", (event) => {
+    const unlistenOffer = await listenEvent("file-transfer-offer", (event) => {
       const manifest = event?.payload;
       if (!manifest?.transfer_id) {
         return;
@@ -1610,11 +1537,11 @@ async function setupFileTransferListeners() {
         layoutController?.renderLayoutDiagram();
         renderTransfersPanel();
 
-        invoke("accept_file_transfer", {
+        invokeCommand("accept_file_transfer", {
           transferId: manifest.transfer_id,
           savePath: null,
         }).catch((err) => {
-          showError(unwrapCommandError(err));
+          showErrorBanner(unwrapErrorMessage(err));
         });
 
         showTransferToast({
@@ -1642,7 +1569,7 @@ async function setupFileTransferListeners() {
                 }
                 layoutController?.renderLayoutDiagram();
                 renderTransfersPanel();
-                invoke("reject_file_transfer", {
+                invokeCommand("reject_file_transfer", {
                   transferId: manifest.transfer_id,
                   reason: "Declined by user",
                 }).catch(() => {});
@@ -1673,11 +1600,11 @@ async function setupFileTransferListeners() {
                 layoutController?.renderLayoutDiagram();
                 renderTransfersPanel();
 
-                invoke("accept_file_transfer", {
+                invokeCommand("accept_file_transfer", {
                   transferId: manifest.transfer_id,
                   savePath: null,
                 }).catch((err) => {
-                  showError(unwrapCommandError(err));
+                  showErrorBanner(unwrapErrorMessage(err));
                 });
                 showTransferToast({
                   id: manifest.transfer_id,
@@ -1694,7 +1621,7 @@ async function setupFileTransferListeners() {
     });
     eventUnlisteners.set("file-transfer-offer", unlistenOffer);
 
-    const unlistenProgress = await listen("file-transfer-progress", (event) => {
+    const unlistenProgress = await listenEvent("file-transfer-progress", (event) => {
       const progress = event?.payload;
       if (!progress?.transfer_id) {
         return;
@@ -1744,7 +1671,7 @@ async function setupFileTransferListeners() {
     });
     eventUnlisteners.set("file-transfer-progress", unlistenProgress);
 
-    const unlistenComplete = await listen("file-transfer-complete", (event) => {
+    const unlistenComplete = await listenEvent("file-transfer-complete", (event) => {
       const payload = event?.payload;
       if (!payload?.transfer_id) {
         return;
@@ -1787,7 +1714,7 @@ async function setupFileTransferListeners() {
                       await openTransferLocation(payload.saved_path, existing?.file_count ?? 1);
                       toast.remove();
                     } catch (error) {
-                      showError(error?.message ?? String(error));
+                      showErrorBanner(error?.message ?? String(error));
                     }
                   },
                 },
@@ -1822,7 +1749,7 @@ function cleanupRuntimeEventListeners() {
     }
 
     try {
-      Promise.resolve(unlisten()).catch((error) => {
+      Promise.resolve(unlistenEvent()).catch((error) => {
         console.warn("[GUI] Failed to remove event listener", error);
       });
     } catch (error) {
@@ -1844,13 +1771,13 @@ function cleanupRuntimeEventListeners() {
   updateTaskbarProgress(null);
 }
 
-function unwrapCommandError(error) {
+function unwrapErrorMessage(error) {
   if (error && typeof error === "object" && "message" in error) {
     const code = String(error.code ?? "internal_error");
 
     if (code === "accessibility_permission_missing") {
       if (isHostMac()) {
-        invoke("show_accessibility_helper").catch((helperError) => {
+        invokeCommand("show_accessibility_helper").catch((helperError) => {
           console.warn("[GUI] Failed to open Accessibility helper", helperError);
         });
       }
@@ -1961,9 +1888,9 @@ async function loadWindowsInputStatus() {
   renderWindowsInputStatus();
   try {
     state.windowsInput = await invokeTimed("get_windows_input_status");
-    clearError();
+    clearErrorBanner();
   } catch (error) {
-    showError(unwrapCommandError(error));
+    showErrorBanner(unwrapErrorMessage(error));
   } finally {
     state.windowsInputLoading = false;
     renderWindowsInputStatus();
@@ -1978,12 +1905,12 @@ async function handleWinServiceToggle() {
   state.windowsInputLoading = true;
   renderWindowsInputStatus();
   try {
-    state.windowsInput = await invoke(
+    state.windowsInput = await invokeCommand(
       installed ? "uninstall_input_service" : "install_input_service",
     );
-    clearError();
+    clearErrorBanner();
   } catch (error) {
-    showError(unwrapCommandError(error));
+    showErrorBanner(unwrapErrorMessage(error));
   } finally {
     state.windowsInputLoading = false;
     renderWindowsInputStatus();
@@ -1991,8 +1918,7 @@ async function handleWinServiceToggle() {
   }
 }
 
-function renderLicenseStatus() {
-  const license = state.license;
+function renderLicenseSurface(license) {
   if (!ui.licenseTierBadge || !ui.licenseStatusText) {
     return;
   }
@@ -2051,10 +1977,10 @@ async function loadLicenseStatus() {
   try {
     state.license = await invokeTimed("get_license_status");
   } catch (error) {
-    showError(unwrapCommandError(error));
+    showErrorBanner(unwrapErrorMessage(error));
   } finally {
     state.licenseLoading = false;
-    renderLicenseStatus();
+    renderLicenseSurface(state.license);
   }
 }
 
@@ -2094,11 +2020,11 @@ async function handleLicenseSubmit() {
   try {
     const updated = await invokeTimed("set_license_key", { licenseKey: key });
     state.license = updated;
-    renderLicenseStatus();
+    renderLicenseSurface(state.license);
     closeLicenseDialog();
-    clearError();
+    clearErrorBanner();
   } catch (error) {
-    const unwrapped = unwrapCommandError(error);
+    const unwrapped = unwrapErrorMessage(error);
     if (ui.licenseModalError) {
       ui.licenseModalError.textContent = unwrapped;
       ui.licenseModalError.hidden = false;
@@ -2117,12 +2043,12 @@ async function handleLicenseRemove() {
   state.licenseLoading = true;
   try {
     state.license = await invokeTimed("remove_license_key");
-    clearError();
+    clearErrorBanner();
   } catch (error) {
-    showError(unwrapCommandError(error));
+    showErrorBanner(unwrapErrorMessage(error));
   } finally {
     state.licenseLoading = false;
-    renderLicenseStatus();
+    renderLicenseSurface(state.license);
   }
 }
 
@@ -2134,7 +2060,7 @@ async function setupUpdaterListeners() {
   }
 
   try {
-    const unlistenProgress = await listen("updater-download-progress", (event) => {
+    const unlistenProgress = await listenEvent("updater-download-progress", (event) => {
       const payload = event?.payload;
       if (!payload) {
         return;
@@ -2164,7 +2090,8 @@ async function setupUpdaterListeners() {
   }
 }
 
-async function checkForUpdates({ silent = false } = {}) {
+async function checkForUpdates(manual = true) {
+  const silent = !manual;
   if (state.updater.checking || state.updater.downloading) {
     return;
   }
@@ -2379,13 +2306,13 @@ async function loadInitialState() {
   const failed = results.find((result) => result.status === "rejected");
 
   if (failed) {
-    showError(unwrapCommandError(failed.reason));
+    showErrorBanner(unwrapErrorMessage(failed.reason));
   } else {
-    clearError();
+    clearErrorBanner();
   }
 }
 
-async function handleEngineRestart() {
+async function restartEngineFromCard() {
   if (state.meshActionInProgress) {
     return;
   }
@@ -2394,12 +2321,12 @@ async function handleEngineRestart() {
   updateEngineRestartButton();
 
   try {
-    const nextStatus = await invoke("restart_engine");
+    const nextStatus = await invokeCommand("restart_engine");
     renderStatus(nextStatus);
     await loadPeersSnapshot();
-    clearError();
+    clearErrorBanner();
   } catch (error) {
-    showError(unwrapCommandError(error));
+    showErrorBanner(unwrapErrorMessage(error));
   } finally {
     state.meshActionInProgress = false;
     updateEngineRestartButton();
@@ -2433,15 +2360,15 @@ function handleConfigSaved(nextConfig, request) {
 
   renderConfig(nextConfig);
   state.pendingRemoteConfig = null;
-  clearError();
+  clearErrorBanner();
 }
 
 function handleConfigSaveError(error) {
   setConfigStatus("");
-  showError(unwrapCommandError(error));
+  showErrorBanner(unwrapErrorMessage(error));
 }
 
-function applyPendingRemoteConfigIfSafe() {
+function applyRemoteConfigIfGateOpen() {
   if (
     state.pendingRemoteConfig === null ||
     state.configDirty ||
@@ -2457,7 +2384,7 @@ function applyPendingRemoteConfigIfSafe() {
   setConfigStatus("Remote layout updated.");
 }
 
-function switchTab(targetTabId) {
+function setActiveTab(targetTabId) {
   state.activeTab = targetTabId;
 
   ui.tabButtons.forEach((button) => {
@@ -2501,7 +2428,7 @@ function bindActions() {
   const windowHandle = getCurrentWindow?.();
   const openExternalUrl = (event) => {
     event.preventDefault();
-    invoke("open_external_url", { url: event.currentTarget.href }).catch((error) => {
+    invokeCommand("open_external_url", { url: event.currentTarget.href }).catch((error) => {
       console.error("Failed to open external URL:", error);
     });
   };
@@ -2583,7 +2510,7 @@ function bindActions() {
       ui.engineRestart,
       "click",
       "__mouseThingEngineRestartHandler",
-      handleEngineRestart,
+      restartEngineFromCard,
     );
   }
 
@@ -2597,7 +2524,7 @@ function bindActions() {
           state.config = {};
         }
         state.config.share_clipboard = event.target.checked;
-        markConfigEdited();
+        markConfigDirty();
         requestConfigSave();
       },
     );
@@ -2613,7 +2540,7 @@ function bindActions() {
           state.config = {};
         }
         state.config.keep_mouse_alive = event.target.checked;
-        markConfigEdited();
+        markConfigDirty();
         requestConfigSave();
       },
     );
@@ -2629,7 +2556,7 @@ function bindActions() {
           state.config = {};
         }
         state.config.release_tap_key = event.target.value;
-        markConfigEdited();
+        markConfigDirty();
         requestConfigSave();
         event.target.blur();
       },
@@ -2651,7 +2578,7 @@ function bindActions() {
     replaceEventHandler(button, "click", "__mouseThingTabClickHandler", () => {
       const clickStartedAt = performance.now();
       const targetTab = button.dataset.tab;
-      switchTab(targetTab);
+      setActiveTab(targetTab);
       const handlerDurationMs = performance.now() - clickStartedAt;
 
       if (handlerDurationMs >= PERF_WARN_TAB_SWITCH_HANDLER_MS) {
@@ -2704,7 +2631,7 @@ function bindActions() {
       ui.btnPairingAllow,
       "click",
       "__mouseThingPairingAllowHandler",
-      handleApprovePairing,
+      () => respondToPairing(true),
     );
   }
 
@@ -2722,7 +2649,7 @@ function bindActions() {
       ui.btnPairingBlock,
       "click",
       "__mouseThingPairingBlockHandler",
-      handleRejectPairing,
+      () => respondToPairing(false),
     );
   }
 
@@ -2731,7 +2658,7 @@ function bindActions() {
       ui.btnPairingCancel,
       "click",
       "__mouseThingPairingCancelHandler",
-      handleCancelPairing,
+      cancelPairingRequest,
     );
   }
 
@@ -2785,7 +2712,7 @@ function bindActions() {
       ui.btnCheckUpdates,
       "click",
       "__mouseThingCheckUpdatesHandler",
-      () => checkForUpdates({ silent: false }),
+      () => checkForUpdates(true),
     );
   }
 
@@ -2829,7 +2756,7 @@ function bindActions() {
       (e) => {
         state.updater.autoUpdateEnabled = Boolean(e.target.checked);
         try {
-          localStorage.setItem("zerog_auto_update", String(state.updater.autoUpdateEnabled));
+          writeLocalPref("zerog_auto_update", String(state.updater.autoUpdateEnabled));
         } catch (_e) {}
       },
     );
@@ -2858,7 +2785,7 @@ async function handleDomContentLoaded() {
     save: (config) => invokeTimed("save_config", { config }, 80),
     onSaved: handleConfigSaved,
     onError: handleConfigSaveError,
-    onIdle: applyPendingRemoteConfigIfSafe,
+    onIdle: applyRemoteConfigIfGateOpen,
   });
   layoutController = createArrangementEditor({
     state,
@@ -2867,8 +2794,8 @@ async function handleDomContentLoaded() {
     isStatusTabActive,
     setConfigStatus,
     saveConfig: requestConfigSave,
-    markConfigEdited,
-    onDragEnd: applyPendingRemoteConfigIfSafe,
+    markConfigEdited: markConfigDirty,
+    onDragEnd: applyRemoteConfigIfGateOpen,
   });
   bindActions();
   setupEventLoopLagProbe();
@@ -2881,7 +2808,7 @@ async function handleDomContentLoaded() {
   await setupFileDropListeners();
   await loadInitialState();
   await setupUpdaterListeners();
-  checkForUpdates({ silent: true }).catch(() => {});
+  checkForUpdates(false).catch(() => {});
 
   // Flush a pending debounced layout save before the webview goes away.
   // `pagehide`/`beforeunload` fire while the app closes, and the visibility

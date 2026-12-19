@@ -8,8 +8,8 @@ import {
   getLegacyIssueMessages,
   getPeerConnectionState,
   getPeerDisplayName,
-  getPeerRowKey,
   getPeerStatusLabel,
+  normalizePeerId,
   isPeerCancelPending,
   isPeerConnectable,
   isPeerConnected,
@@ -27,11 +27,11 @@ describe("peer view model helpers", () => {
     expect(isPeerConnected(peer, statusDisconnected)).toBe(false);
   });
   it("uses peer_id as the row identity key", () => {
-    expect(getPeerRowKey({ peer_id: "peer-123", name: "Shared" })).toBe("peer-123");
+    expect(normalizePeerId("peer-123")).toBe("peer-123");
   });
 
   it("normalizes row identity key to canonical lowercase id", () => {
-    expect(getPeerRowKey({ peer_id: "  PEER-123  " })).toBe("peer-123");
+    expect(normalizePeerId("  PEER-123  ")).toBe("peer-123");
   });
 
   it("renders duplicate display names with a peer id suffix", () => {
