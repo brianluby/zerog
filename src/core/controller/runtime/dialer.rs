@@ -5,7 +5,7 @@ use crate::core::api::{
 };
 use crate::core::controller::config_state::ConfigStore;
 use crate::core::controller::events::PeerUpdate;
-use crate::core::controller::peers::{ConnectedPeer, ConnectedPeerDirection, DialState, PeerStore};
+use crate::core::controller::peers::{ConnectedPeer, ConnectionDirection, DialState, PeerStore};
 use crate::core::controller::{CoreError, CoreResult};
 use crate::core::discovery::DiscoveredPeer;
 use crate::events::LayoutUpdateEvent;
@@ -35,10 +35,10 @@ impl RunningController {
                 };
 
                 let attempt = ctx.peers.set_connecting(&peer.peer_id);
-                Self::spawn_connection(ctx, peer.into(), false, attempt);
+                Self::spawn_connection(ctx, peer, false, attempt);
             }
             ControllerEvent::RetryPeer { peer_id, retry_at } => {
-                if !matches!(ctx.peers.dial_state(&peer_id), DialState::Backoff(until) if until == retry_at)
+                if !matches!(ctx.peers.dial_state(&peer_id), DialState::Backoff { retry_at: until } if until == retry_at)
                 {
                     return;
                 }
@@ -55,7 +55,7 @@ impl RunningController {
                 // direct addresses bypass this and always dial.
                 if !peer_id.starts_with("direct-")
                     && Self::preferred_connection_direction(ctx.local_peer_id, &peer_id)
-                        == ConnectedPeerDirection::Inbound
+                        == ConnectionDirection::Inbound
                 {
                     tracing::info!(
                         peer_id = %peer_id,
@@ -87,10 +87,10 @@ impl RunningController {
                 }
 
                 let attempt = ctx.peers.set_connecting(&peer.peer_id);
-                Self::spawn_connection(ctx, peer.into(), true, attempt);
+                Self::spawn_connection(ctx, peer, true, attempt);
             }
             ControllerEvent::ConnectFailed { peer_id, attempt } => {
-                if ctx.peers.dial_state(&peer_id) != DialState::Connecting(attempt) {
+                if ctx.peers.dial_state(&peer_id) != (DialState::Connecting { attempt }) {
                     return;
                 }
                 // Peer connected via inbound while our outbound was racing — ignore.
@@ -143,12 +143,13 @@ impl RunningController {
         ctx: &mut RuntimeContext<'_>,
         peer: DiscoveredPeer,
         is_auto_connect: bool,
-        mut attempt: Instant,
+        mut attempt: u64,
     ) {
         let local_peer_id = ctx.local_peer_id.to_string();
         let connector = Arc::clone(&ctx.connector);
         let engine = Arc::clone(&ctx.session);
         let peers = Arc::clone(&ctx.peers);
+        let config_store = ctx.config_store.clone();
         let updates = Arc::clone(&ctx.updates);
         let controller_tx = ctx.controller_tx.clone();
 
@@ -156,7 +157,7 @@ impl RunningController {
             match connector.connect(peer.clone(), is_auto_connect).await {
                 Ok(connected) => {
                     if peer.peer_id != connected.peer.peer_id {
-                        if peers.dial_state(&peer.peer_id) != DialState::Connecting(attempt) {
+                        if peers.dial_state(&peer.peer_id) != (DialState::Connecting { attempt }) {
                             engine.close_duplicate(
                                 connected.connection,
                                 b"connection cancelled",
@@ -170,7 +171,7 @@ impl RunningController {
                     // The user may have cancelled while we were dialing. If
                     // we are no longer in Connecting, drop the fresh
                     // connection instead of resurrecting pairing state.
-                    if peers.dial_state(&connected.peer.peer_id) != DialState::Connecting(attempt) {
+                    if peers.dial_state(&connected.peer.peer_id) != (DialState::Connecting { attempt }) {
                         engine.close_duplicate(
                             connected.connection,
                             b"connection cancelled",
@@ -186,7 +187,7 @@ impl RunningController {
                             &local_peer_id,
                             &connected_peer.peer_id,
                             existing.direction,
-                            ConnectedPeerDirection::Outbound,
+                            ConnectionDirection::Outbound,
                         ) {
                             engine.close_duplicate(
                                 Arc::clone(&connection),
@@ -204,12 +205,14 @@ impl RunningController {
                         );
                     }
 
-                    let is_paired = peers.is_paired(&connected_peer.peer_id);
+                    let is_paired = config_store
+                        .snapshot()
+                        .is_peer_paired(&connected_peer.peer_id);
                     if !is_paired || !certificate_trusted {
                         // Re-check after the (possibly slow) handshake: a Cancel
                         // during dial must win over a fresh pairing waiter.
                         if peers.dial_state(&connected_peer.peer_id)
-                            != DialState::Connecting(attempt)
+                            != (DialState::Connecting { attempt })
                         {
                             engine.close_duplicate(connection, b"connection cancelled");
                             return ControllerTaskEvent::None;
@@ -253,7 +256,14 @@ impl RunningController {
                     }
 
                     if let Err(error) =
-                        Self::commit_outbound_peer(&peer, connected_peer, &engine, &peers, &updates)
+                        Self::commit_outbound_peer(
+                            &peer,
+                            connected_peer,
+                            &engine,
+                            &peers,
+                            &updates,
+                            is_paired,
+                        )
                     {
                         engine.close_duplicate(
                             connection,
@@ -275,7 +285,7 @@ impl RunningController {
                 Err(error) => {
                     // A dial failure after Cancel must stay idle: do not emit
                     // ConnectFailed (which would schedule backoff/retry).
-                    if peers.dial_state(&peer.peer_id) != DialState::Connecting(attempt) {
+                    if peers.dial_state(&peer.peer_id) != (DialState::Connecting { attempt }) {
                         return ControllerTaskEvent::None;
                     }
                     tracing::warn!(
@@ -326,6 +336,7 @@ impl RunningController {
         engine: &Arc<dyn crate::core::platform::SessionEngine>,
         peers: &PeerStore,
         updates: &broadcast::Sender<PeerUpdate>,
+        is_paired: bool,
     ) -> CoreResult<()> {
         if discovered.peer_id.starts_with("direct-") && discovered.peer_id != connected.peer_id {
             peers.remove_peer(&discovered.peer_id);
@@ -341,7 +352,7 @@ impl RunningController {
         engine
             .add_peer(
                 peer_ref,
-                connected.addr,
+                connected.listen_addr,
                 edge,
                 connected.virtual_bounds,
                 false,
@@ -362,7 +373,7 @@ impl RunningController {
             updates,
             &connected,
             &hostname,
-            peers.is_paired(&connected.peer_id),
+            is_paired,
         );
         Ok(())
     }
@@ -377,7 +388,7 @@ impl RunningController {
             peer_id: connected.peer_id.clone(),
             name: connected.name.clone(),
             hostname: hostname.to_string(),
-            addr: connected.addr.to_string(),
+            addr: connected.listen_addr.to_string(),
             platform: connected.platform.clone(),
             screen: None,
             virtual_bounds: connected
@@ -411,8 +422,8 @@ impl RunningController {
     pub(super) fn should_keep_new_connection(
         local_peer_id: &str,
         remote_peer_id: &str,
-        existing_direction: ConnectedPeerDirection,
-        new_direction: ConnectedPeerDirection,
+        existing_direction: ConnectionDirection,
+        new_direction: ConnectionDirection,
     ) -> bool {
         if existing_direction == new_direction {
             return true;
@@ -424,11 +435,11 @@ impl RunningController {
     pub(super) fn preferred_connection_direction(
         local_peer_id: &str,
         remote_peer_id: &str,
-    ) -> ConnectedPeerDirection {
+    ) -> ConnectionDirection {
         if local_peer_id < remote_peer_id {
-            ConnectedPeerDirection::Outbound
+            ConnectionDirection::Outbound
         } else {
-            ConnectedPeerDirection::Inbound
+            ConnectionDirection::Inbound
         }
     }
 

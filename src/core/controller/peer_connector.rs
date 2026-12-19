@@ -1,4 +1,4 @@
-use super::peers::{ConnectedPeer, ConnectedPeerDirection};
+use super::peers::{ConnectedPeer, ConnectionDirection};
 use super::{CoreError, CoreResult};
 use crate::core::discovery::DiscoveredPeer;
 use crate::core::handshake::{HandshakeClient, HandshakeConnection, HandshakePeer};
@@ -151,11 +151,11 @@ impl PeerConnector {
         Ok(ConnectedPeer {
             peer_id: peer.peer_id,
             name: peer.name,
-            addr: connected_addr,
-            conn_addr: Some(connected_addr),
+            listen_addr: connected_addr,
+            connection_addr: Some(connected_addr),
             virtual_bounds: peer.display_bounds,
             display_rects: peer.display_rects,
-            direction: ConnectedPeerDirection::Outbound,
+            direction: ConnectionDirection::Outbound,
             platform: peer.platform.or(discovered_peer.platform),
         })
     }
@@ -215,7 +215,7 @@ mod tests {
 
         assert_eq!(connected.peer_id, "peer-b");
         assert_eq!(connected.name, "Peer B");
-        assert_eq!(connected.addr, discovered_peer.primary_addr);
+        assert_eq!(connected.listen_addr, discovered_peer.primary_addr);
         assert!(!peers.is_connected("peer-b"));
     }
 
@@ -257,7 +257,7 @@ mod tests {
 
         assert_eq!(connected.peer.peer_id, "peer-b");
         assert_eq!(connected.peer.name, "Peer B");
-        assert_eq!(connected.peer.addr, server_addr);
+        assert_eq!(connected.peer.listen_addr, server_addr);
         assert!(!peers.is_connected("peer-b"));
 
         server_task.abort();
@@ -325,7 +325,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(connected.peer.peer_id, "peer-b");
-        assert_eq!(connected.peer.addr, right_addr);
+        assert_eq!(connected.peer.listen_addr, right_addr);
         let rejected = wrong_task.await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -373,7 +373,7 @@ mod tests {
 
         assert_eq!(connected.peer.peer_id, "direct-remote");
         assert_eq!(connected.peer.name, "Remote Machine");
-        assert_eq!(connected.peer.addr, server_addr);
+        assert_eq!(connected.peer.listen_addr, server_addr);
         assert!(!peers.is_connected("direct-remote"));
 
         server_task.abort();

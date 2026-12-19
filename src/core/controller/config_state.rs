@@ -48,9 +48,11 @@ impl ConfigStore {
 
     pub(super) fn pair_peer(&self, peer_id: &str) -> CoreResult<ConfigSnapshot> {
         let mut snapshot = self.snapshot();
-        let canonical = crate::core::peer_state::canonical_peer_id(peer_id);
-        if !snapshot.is_peer_paired(&canonical) {
-            snapshot.paired_peers.push(canonical);
+        if snapshot.is_peer_paired(peer_id) {
+            return Ok(snapshot);
+        }
+        snapshot.pair_peer(peer_id);
+        if snapshot.is_peer_paired(peer_id) {
             self.replace(snapshot.clone());
             self.persist()?;
         }
@@ -59,6 +61,9 @@ impl ConfigStore {
 
     pub(super) fn unpair_peer(&self, peer_id: &str) -> CoreResult<ConfigSnapshot> {
         let mut snapshot = self.snapshot();
+        if !snapshot.is_peer_paired(peer_id) && !snapshot.is_peer_paused(peer_id) {
+            return Ok(snapshot);
+        }
         snapshot.unpair_peer(peer_id);
         self.replace(snapshot.clone());
         self.persist()?;

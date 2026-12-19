@@ -61,7 +61,7 @@ impl Controller {
         let config = ConfigStore::load();
         let config_snapshot = config.snapshot();
         let edge_assignments = EdgeAssignments::from_config(&config_snapshot);
-        let peers = Arc::new(PeerStore::new(config.clone()));
+        let peers = Arc::new(PeerStore::new());
         peers.replace_configured_edges(&edge_assignments);
         let (updates_tx, _) = tokio::sync::broadcast::channel(100);
         let updates = Arc::new(updates_tx);
@@ -83,7 +83,7 @@ impl Controller {
 
         let config = self.config.snapshot();
         let edge_assignments = EdgeAssignments::from_config(&config);
-        self.refresh_configured_peers(&edge_assignments);
+        self.peers.replace_configured_edges(&edge_assignments);
         let peer_ids = self.peers.discovered_peer_ids();
         let runtime = RunningController::start(
             port,
@@ -108,11 +108,10 @@ impl Controller {
         let _ = self
             .updates
             .send(events::PeerUpdate::StatusChanged(self.get_status()));
-        let _ = self
-            .updates
-            .send(events::PeerUpdate::Discovered(self.peers.snapshots(
-                &self.identity.peer_id,
-            )));
+        let _ = self.updates.send(events::PeerUpdate::Discovered(
+            self.peers
+                .snapshots(&self.identity.peer_id, &self.config.snapshot()),
+        ));
 
         Ok(())
     }
@@ -132,7 +131,6 @@ impl Controller {
         if let Some((runtime, connected_peer_ids)) = self.take_runtime() {
             self.peers.prepare_for_restart();
             runtime.stop(connected_peer_ids);
-            self.peers.prepare_for_restart();
         }
 
         self.start(port)
@@ -168,10 +166,16 @@ impl Controller {
             .runtime
             .as_ref()
             .map(|runtime| {
-                self.peers
-                    .runtime_snapshots(&runtime.peer_runtime_state(), &self.identity.peer_id)
+                self.peers.runtime_snapshots(
+                    &runtime.peer_runtime_state(),
+                    &self.identity.peer_id,
+                    &self.config.snapshot(),
+                )
             })
-            .unwrap_or_else(|| self.peers.snapshots(&self.identity.peer_id));
+            .unwrap_or_else(|| {
+                self.peers
+                    .snapshots(&self.identity.peer_id, &self.config.snapshot())
+            });
         peers.push(self.local_peer_snapshot());
         peers
     }
@@ -329,7 +333,7 @@ impl Controller {
     /// Saves the configuration.
     pub fn save_config(&mut self, snapshot: ConfigSnapshot) -> CoreResult<()> {
         let edge_assignments = EdgeAssignments::from_config(&snapshot);
-        self.refresh_configured_peers(&edge_assignments);
+        self.peers.replace_configured_edges(&edge_assignments);
         self.config.replace(snapshot.clone());
         self.config.persist()?;
 
@@ -403,10 +407,6 @@ impl Controller {
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<events::PeerUpdate>> {
         Some(self.updates.subscribe())
-    }
-
-    fn refresh_configured_peers(&self, assignments: &EdgeAssignments) {
-        self.peers.replace_configured_edges(assignments);
     }
 }
 
