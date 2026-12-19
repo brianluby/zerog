@@ -668,6 +668,12 @@ impl ModePhase {
         guard.set_phase(HandoffPhase::Idle);
         guard.handoff_source_position = None;
         self.clear_pressed_buttons();
+        self.mode
+            .store(TransferMode::LocalControl as u8, Ordering::Release);
+        self.capture_policy.store(
+            CapturePolicy::from_transfer_mode(TransferMode::LocalControl) as u8,
+            Ordering::Release,
+        );
     }
 
     pub(crate) fn set_mode(
@@ -683,6 +689,12 @@ impl ModePhase {
             to_mode = ?next,
             "starting cursor mode change"
         );
+        let previous = self.mode();
+        self.mode.store(next as u8, Ordering::Release);
+        self.capture_policy.store(
+            CapturePolicy::from_transfer_mode(next) as u8,
+            Ordering::Release,
+        );
         match next {
             TransferMode::RemoteControl => {
                 trace!(target: "zerog::platform::shared::transition",
@@ -692,7 +704,14 @@ impl ModePhase {
                     hidden = true,
                     "changing cursor visibility"
                 );
-                injection.set_cursor_hidden(true)?;
+                if let Err(error) = injection.set_cursor_hidden(true) {
+                    self.mode.store(previous as u8, Ordering::Release);
+                    self.capture_policy.store(
+                        CapturePolicy::from_transfer_mode(previous) as u8,
+                        Ordering::Release,
+                    );
+                    return Err(error);
+                }
                 trace!(target: "zerog::platform::shared::transition",
                     domain = "runtime.transition",
                     transition_key = "os_call",
@@ -708,6 +727,11 @@ impl ModePhase {
                         "failed to lock cursor position"
                     );
                     let _ = injection.set_cursor_hidden(false);
+                    self.mode.store(previous as u8, Ordering::Release);
+                    self.capture_policy.store(
+                        CapturePolicy::from_transfer_mode(previous) as u8,
+                        Ordering::Release,
+                    );
                     return Err(error);
                 }
             }
@@ -718,7 +742,14 @@ impl ModePhase {
                     operation = "unlock_cursor_position",
                     "unlocking cursor position"
                 );
-                injection.unlock_cursor_position()?;
+                if let Err(error) = injection.unlock_cursor_position() {
+                    self.mode.store(previous as u8, Ordering::Release);
+                    self.capture_policy.store(
+                        CapturePolicy::from_transfer_mode(previous) as u8,
+                        Ordering::Release,
+                    );
+                    return Err(error);
+                }
                 trace!(target: "zerog::platform::shared::transition",
                     domain = "runtime.transition",
                     transition_key = "os_call",
@@ -735,15 +766,15 @@ impl ModePhase {
                         "failed to show cursor"
                     );
                     let _ = injection.lock_cursor_position();
+                    self.mode.store(previous as u8, Ordering::Release);
+                    self.capture_policy.store(
+                        CapturePolicy::from_transfer_mode(previous) as u8,
+                        Ordering::Release,
+                    );
                     return Err(error);
                 }
             }
         }
-        self.mode.store(next as u8, Ordering::Release);
-        self.capture_policy.store(
-            CapturePolicy::from_transfer_mode(next) as u8,
-            Ordering::Release,
-        );
         Ok(())
     }
 
@@ -770,6 +801,12 @@ impl ModePhase {
             guard.last_edge_position = Some(pos);
         }
         self.recover();
+        self.mode
+            .store(TransferMode::LocalControl as u8, Ordering::Release);
+        self.capture_policy.store(
+            CapturePolicy::from_transfer_mode(TransferMode::LocalControl) as u8,
+            Ordering::Release,
+        );
         trace!(target: "zerog::platform::shared::transition",
             domain = "runtime.transition",
             transition_key = "os_call",
@@ -831,11 +868,6 @@ impl ModePhase {
                 "failed to show cursor"
             );
         }
-        self.mode.store(TransferMode::LocalControl as u8, Ordering::Release);
-        self.capture_policy.store(
-            CapturePolicy::from_transfer_mode(TransferMode::LocalControl) as u8,
-            Ordering::Release,
-        );
         if let Some((x, y)) = initial_pos {
             trace!(target: "zerog::platform::shared::transition",
                 domain = "runtime.transition",
