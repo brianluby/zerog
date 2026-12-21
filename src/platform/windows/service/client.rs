@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -24,6 +25,8 @@ pub struct WindowsInputStatus {
 pub struct ServiceBackedInjection {
     fallback: Arc<dyn EventInjection>,
     marker: u64,
+    /// Mouse buttons a peer is holding (bitmask), however each press was sent.
+    held_buttons: AtomicU8,
     #[cfg(target_os = "windows")]
     secure_probe: std::sync::Mutex<SecureProbe>,
     #[cfg(target_os = "windows")]
@@ -41,6 +44,7 @@ impl ServiceBackedInjection {
         Self {
             fallback,
             marker,
+            held_buttons: AtomicU8::new(0),
             #[cfg(target_os = "windows")]
             secure_probe: std::sync::Mutex::new(SecureProbe {
                 checked_at: None,
@@ -150,7 +154,14 @@ impl EventInjection for ServiceBackedInjection {
     fn inject_mouse_button(&self, button: u8, pressed: bool) -> Result<()> {
         self.route(InputOp::MouseButton { button, pressed }, || {
             self.fallback.inject_mouse_button(button, pressed)
-        })
+        })?;
+        let mask = 1u8.checked_shl(button.into()).unwrap_or(0);
+        if pressed {
+            self.held_buttons.fetch_or(mask, Ordering::Relaxed);
+        } else {
+            self.held_buttons.fetch_and(!mask, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn inject_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<()> {
@@ -203,6 +214,12 @@ impl EventInjection for ServiceBackedInjection {
     }
 
     fn release_all_keys(&self) -> Result<()> {
+        // A button may have been pressed on the other side of an admin prompt
+        // appearing or closing, so release it wherever input goes now.
+        let held = self.held_buttons.load(Ordering::Relaxed);
+        for button in (0..8).filter(|button| held & (1 << button) != 0) {
+            let _ = self.inject_mouse_button(button, false);
+        }
         let _ = self.route(InputOp::ReleaseAll, || Ok(()));
         self.fallback.release_all_keys()
     }
@@ -222,6 +239,7 @@ unsafe impl Send for PipeHandle {}
 struct PipeLink {
     handle: PipeHandle,
     fail_until: Option<std::time::Instant>,
+    is_service_pipe: fn(windows_sys::Win32::Foundation::HANDLE) -> bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -230,6 +248,7 @@ impl PipeLink {
         Self {
             handle: PipeHandle(windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE),
             fail_until: None,
+            is_service_pipe: owned_by_service,
         }
     }
 
@@ -288,6 +307,11 @@ impl PipeLink {
             self.mark_down();
             bail!("input service pipe refused connection");
         }
+        if !(self.is_service_pipe)(handle) {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            self.mark_down();
+            bail!("input pipe was not created by the input service");
+        }
         self.handle.0 = handle;
         Ok(())
     }
@@ -314,6 +338,45 @@ impl PipeLink {
             bail!("input service pipe write failed");
         }
         Ok(())
+    }
+}
+
+/// True when the pipe was created by the SYSTEM service.
+///
+/// Any account can create a pipe with the service's name before the service
+/// does, and would then receive everything typed into admin prompts. Windows
+/// makes SYSTEM or Administrators the owner of what the service creates, and
+/// a process without administrator rights cannot claim either.
+#[cfg(target_os = "windows")]
+fn owned_by_service(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid,
+    };
+
+    unsafe {
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        let status = GetSecurityInfo(
+            pipe,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if status != ERROR_SUCCESS {
+            return false;
+        }
+        let trusted = !owner.is_null()
+            && (IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0);
+        LocalFree(descriptor);
+        trusted
     }
 }
 
@@ -567,10 +630,33 @@ fn stage_service_binary() -> Result<String> {
                 .map_err(|error| anyhow!("could not create service directory: {error}"))?;
         }
         stop_existing_service();
-        std::fs::copy(&source, &dest)
+        copy_once_unlocked(&source, &dest)
             .map_err(|error| anyhow!("could not stage service binary: {error}"))?;
     }
     Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Copies over the service binary, waiting for a service that just reported
+/// itself stopped to exit and let go of the file.
+#[cfg(target_os = "windows")]
+fn copy_once_unlocked(source: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let error = match std::fs::copy(source, dest) {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        };
+        let locked = matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        );
+        if !locked || std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -972,7 +1058,7 @@ fn current_exe_path() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     struct FakeInjection {
         moves: AtomicUsize,
@@ -1043,5 +1129,169 @@ mod tests {
             injection.inject_mouse_move(10, 20).unwrap();
             assert_eq!(fake.moves.load(Ordering::SeqCst), 1);
         });
+    }
+
+    /// Direct injection that fails while another desktop has input, as SendInput does.
+    #[cfg(target_os = "windows")]
+    #[derive(Default)]
+    struct DesktopBoundInjection {
+        blocked: std::sync::atomic::AtomicBool,
+        buttons: std::sync::Mutex<Vec<(u8, bool)>>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl EventInjection for DesktopBoundInjection {
+        fn inject_mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+
+        fn inject_mouse_button(&self, button: u8, pressed: bool) -> Result<()> {
+            if self.blocked.load(Ordering::SeqCst) {
+                bail!("another desktop has input");
+            }
+            self.buttons.lock().unwrap().push((button, pressed));
+            Ok(())
+        }
+
+        fn inject_mouse_wheel(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_cursor_hidden(&self, _hidden: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn warp_cursor(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn show_admin_prompt(
+        injection: &ServiceBackedInjection,
+        direct: &DesktopBoundInjection,
+        shown: bool,
+    ) {
+        direct.blocked.store(shown, Ordering::SeqCst);
+        let mut probe = injection.secure_probe.lock().unwrap();
+        probe.secure_active = shown;
+        // A future check time keeps the real desktop from being probed.
+        probe.checked_at = Some(std::time::Instant::now() + Duration::from_secs(60));
+    }
+
+    /// Creates the input pipe as this user and collects what is sent to it.
+    #[cfg(target_os = "windows")]
+    fn record_pipe_ops() -> std::thread::JoinHandle<Vec<InputOp>> {
+        use super::super::server::{create_listener_named, process_user_sid, sid_to_string};
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+
+        let sid = process_user_sid(std::process::id()).unwrap();
+        let name = super::super::protocol::pipe_name();
+        let listener = create_listener_named(&name, &sid_to_string(&sid).unwrap()).unwrap() as usize;
+        std::thread::spawn(move || {
+            let listener = listener as windows_sys::Win32::Foundation::HANDLE;
+            let mut ops = Vec::new();
+            let mut buffer = [0u8; 4096];
+            unsafe { ConnectNamedPipe(listener, std::ptr::null_mut()) };
+            loop {
+                let mut read = 0u32;
+                let ok = unsafe {
+                    ReadFile(
+                        listener,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        &mut read,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || read == 0 {
+                    break;
+                }
+                let (envelope, _) =
+                    super::super::protocol::decode_frame(&buffer[..read as usize]).unwrap();
+                ops.push(envelope.op);
+            }
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(listener) };
+            ops
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn button_pressed_before_admin_prompt_is_released_during_it() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let server = record_pipe_ops();
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            injection.pipe.lock().unwrap().is_service_pipe = |_| true;
+            show_admin_prompt(&injection, &direct, false);
+            injection.inject_mouse_button(0, true).unwrap();
+            show_admin_prompt(&injection, &direct, true);
+            injection.release_all_keys().unwrap();
+            drop(injection);
+            let ops = server.join().unwrap();
+            assert!(
+                ops.contains(&InputOp::MouseButton { button: 0, pressed: false }),
+                "button left held: {ops:?}"
+            );
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn button_pressed_during_admin_prompt_is_released_after_it() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let server = record_pipe_ops();
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            injection.pipe.lock().unwrap().is_service_pipe = |_| true;
+            show_admin_prompt(&injection, &direct, true);
+            injection.inject_mouse_button(0, true).unwrap();
+            show_admin_prompt(&injection, &direct, false);
+            injection.release_all_keys().unwrap();
+            drop(injection);
+            let ops = server.join().unwrap();
+            assert_eq!(ops[0], InputOp::MouseButton { button: 0, pressed: true });
+            assert_eq!(*direct.buttons.lock().unwrap(), vec![(0, false)]);
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn input_is_not_sent_to_a_pipe_the_service_does_not_own() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let server = record_pipe_ops();
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            show_admin_prompt(&injection, &direct, true);
+            let _ = injection.inject_key_press(0x04);
+            drop(injection);
+            assert_eq!(server.join().unwrap(), Vec::new());
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn service_binary_copy_waits_for_the_old_service_to_exit() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let (source, dest) = (folder.path().join("new.exe"), folder.path().join("old.exe"));
+        std::fs::write(&source, "new").unwrap();
+        std::fs::write(&dest, "old").unwrap();
+        let running = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dest)
+            .unwrap();
+        assert!(std::fs::copy(&source, &dest).is_err());
+        let exiting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(running);
+        });
+        copy_once_unlocked(&source, &dest).unwrap();
+        exiting.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
     }
 }

@@ -25,10 +25,10 @@ use windows_sys::Win32::System::Services::{
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, HDESK, OpenInputDesktop, SetThreadDesktop,
+    CloseDesktop, GetThreadDesktop, HDESK, OpenInputDesktop, SetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::core::{PCWSTR, PWSTR};
 
@@ -364,7 +364,22 @@ fn poke_pipe() {
     }
 }
 
+/// Measures the desktop in physical pixels, as the app does.
+///
+/// Without this, Windows reports scaled-down sizes on displays above 100% and
+/// the pointer lands too far from the top left corner.
+fn use_physical_pixels() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 fn run_pipe_loop() {
+    use_physical_pixels();
     while !stopped() {
         // Bind the pipe to whoever owns the physical console session right now.
         // Re-resolved every iteration so fast user switching picks up the new
@@ -418,7 +433,7 @@ fn create_listener(session_sid: &str) -> Result<HANDLE> {
     create_listener_named(&pipe_name(), session_sid)
 }
 
-fn create_listener_named(name: &str, session_sid: &str) -> Result<HANDLE> {
+pub(super) fn create_listener_named(name: &str, session_sid: &str) -> Result<HANDLE> {
     let pipe_sddl = super::wide_null(&pipe_security_descriptor(session_sid));
     let mut descriptor: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut descriptor_size = 0u32;
@@ -504,6 +519,10 @@ fn serve_connection(connection: ConnectionHandle, session_sid: &[u8]) {
             dispatch(&mut cached, &envelope);
         }
     }
+    // Dropping the injection releases whatever the client left held, which
+    // only works on the desktop that has input.
+    let _desktop = attach_input_desktop();
+    drop(cached);
 }
 
 fn dispatch(cached: &mut Option<(u64, WindowsEventInjection)>, envelope: &Envelope) {
@@ -599,7 +618,7 @@ fn active_console_user_sid() -> Option<Vec<u8>> {
 }
 
 /// SID of the account that owns a process.
-fn process_user_sid(process_id: u32) -> Option<Vec<u8>> {
+pub(super) fn process_user_sid(process_id: u32) -> Option<Vec<u8>> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
         if process.is_null() {
@@ -617,7 +636,7 @@ fn process_user_sid(process_id: u32) -> Option<Vec<u8>> {
     }
 }
 
-fn sid_to_string(sid: &[u8]) -> Option<String> {
+pub(super) fn sid_to_string(sid: &[u8]) -> Option<String> {
     let mut text: PWSTR = std::ptr::null_mut();
     let ok = unsafe { ConvertSidToStringSidW(sid.as_ptr() as PSID, &mut text) };
     if ok == 0 || text.is_null() {
@@ -679,6 +698,7 @@ fn sids_equal(left: &[u8], right: &[u8]) -> bool {
 fn attach_input_desktop() -> Option<DesktopGuard> {
     use windows_sys::Win32::Foundation::GENERIC_ALL;
 
+    let previous = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
     let desktop = unsafe { OpenInputDesktop(0, FALSE, GENERIC_ALL) };
     if desktop.is_null() {
         return None;
@@ -689,7 +709,7 @@ fn attach_input_desktop() -> Option<DesktopGuard> {
         }
         return None;
     }
-    Some(DesktopGuard(desktop))
+    Some(DesktopGuard { desktop, previous })
 }
 
 static SERVICE_INJECT_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
@@ -702,12 +722,17 @@ struct ConnectionHandle(HANDLE);
 
 unsafe impl Send for ConnectionHandle {}
 
-struct DesktopGuard(HDESK);
+struct DesktopGuard {
+    desktop: HDESK,
+    previous: HDESK,
+}
 
 impl Drop for DesktopGuard {
     fn drop(&mut self) {
         unsafe {
-            CloseDesktop(self.0);
+            // Windows refuses to close a desktop a thread is still using.
+            SetThreadDesktop(self.previous);
+            CloseDesktop(self.desktop);
         }
     }
 }
@@ -833,5 +858,51 @@ mod tests {
             unsafe { CloseHandle(client) };
         }
         unsafe { CloseHandle(listener) };
+    }
+
+    #[test]
+    fn following_the_input_desktop_does_not_leak_handles() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+        fn handle_count() -> u32 {
+            let mut count = 0;
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+            count
+        }
+
+        let grown = std::thread::spawn(|| {
+            if attach_input_desktop().is_none() {
+                return 0;
+            }
+            let before = handle_count();
+            for _ in 0..1000 {
+                drop(attach_input_desktop());
+            }
+            handle_count().saturating_sub(before)
+        })
+        .join()
+        .unwrap();
+        assert!(grown < 500, "1000 events leaked {grown} handles");
+    }
+
+    #[test]
+    fn helper_measures_the_desktop_in_physical_pixels() {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        };
+
+        let size = || unsafe {
+            (
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        use_physical_pixels();
+        let measured = size();
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert_eq!(measured, size());
     }
 }

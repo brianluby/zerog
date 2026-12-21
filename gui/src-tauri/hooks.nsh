@@ -1,5 +1,13 @@
 !macro NSIS_HOOK_POSTINSTALL
-  CopyFiles /SILENT "$INSTDIR\ZeroG.exe" "$INSTDIR\zerog-input.exe"
+  ; With UAC Control on, the old service is running from zerog-input.exe and
+  ; locks it. Installing the service again stops it, replaces it and starts it.
+  nsExec::Exec '"$SYSDIR\sc.exe" query zerog-input'
+  Pop $0
+  ${If} $0 == 0
+    ExecWait '"$INSTDIR\ZeroG.exe" --install-service'
+  ${Else}
+    CopyFiles /SILENT "$INSTDIR\ZeroG.exe" "$INSTDIR\zerog-input.exe"
+  ${EndIf}
 
   ; Let peers reach ZeroG on every network type. Without these rules Windows
   ; asks once and only allows the network type the PC is on at that moment

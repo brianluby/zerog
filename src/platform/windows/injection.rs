@@ -206,15 +206,6 @@ impl EventInjection for WindowsEventInjection {
             _ => bail!("Unsupported mouse button index: {button}"),
         };
 
-        if button < 8 {
-            let mask = 1u8 << button;
-            if pressed {
-                self.pressed_buttons.fetch_or(mask, Ordering::Relaxed);
-            } else {
-                self.pressed_buttons.fetch_and(!mask, Ordering::Relaxed);
-            }
-        }
-
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -229,7 +220,15 @@ impl EventInjection for WindowsEventInjection {
             },
         };
 
-        self.send_mouse_input(input)
+        self.send_mouse_input(input)?;
+
+        let mask = 1u8 << button;
+        if pressed {
+            self.pressed_buttons.fetch_or(mask, Ordering::Relaxed);
+        } else {
+            self.pressed_buttons.fetch_and(!mask, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn inject_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<()> {
@@ -820,5 +819,43 @@ mod tests {
         injection.release_all_keys().unwrap();
 
         assert_eq!(injection.pressed_buttons.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn button_press_that_never_reached_the_desktop_is_not_tracked() {
+        use crate::platform::EventInjection;
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::GENERIC_ALL;
+        use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
+
+        std::thread::spawn(|| {
+            // A desktop without input stands in for the user's desktop while an
+            // admin prompt has input, and keeps the press off the real screen.
+            let name: Vec<u16> = format!("zerog-test-{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let desktop = unsafe {
+                CreateDesktopW(
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    GENERIC_ALL,
+                    std::ptr::null(),
+                )
+            };
+            assert!(!desktop.is_null());
+            assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
+
+            let mut injection = super::WindowsEventInjection::new_test();
+            injection.dry_run = false;
+            let moved = injection.inject_mouse_move_relative(0, 0);
+            assert!(moved.is_err(), "SendInput reached another desktop");
+            assert!(injection.inject_mouse_button(4, true).is_err());
+            assert_eq!(injection.pressed_buttons.load(Ordering::Relaxed), 0);
+            injection.dry_run = true;
+        })
+        .join()
+        .unwrap();
     }
 }
