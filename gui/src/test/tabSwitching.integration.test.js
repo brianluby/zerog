@@ -524,6 +524,7 @@ describe("Tab switching and event-driven updates", () => {
       expect(statusEl.textContent).toContain("Disabled");
       expect(statusEl.classList.contains("uac-status--disabled")).toBe(true);
       expect(serviceBtn.textContent).toBe("Enable UAC Control");
+      expect(document.querySelector("#windows-input-approval").hidden).toBe(false);
       expect(serviceBtn.classList.contains("btn-primary")).toBe(true);
     });
 
@@ -564,6 +565,7 @@ describe("Tab switching and event-driven updates", () => {
       expect(statusEl.textContent).toContain("Active");
       expect(statusEl.classList.contains("uac-status--active")).toBe(true);
       expect(serviceBtn.textContent).toBe("Disable UAC Control");
+      expect(document.querySelector("#windows-input-approval").hidden).toBe(true);
       expect(serviceBtn.classList.contains("btn-primary")).toBe(false);
     });
 

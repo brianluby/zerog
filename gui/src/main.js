@@ -115,6 +115,7 @@ const ui = {
   btnPairingCancel: null,
   windowsInputCard: null,
   windowsInputStatus: null,
+  windowsInputApproval: null,
   btnWinService: null,
   licenseTierBadge: null,
   licenseStatusText: null,
@@ -188,6 +189,7 @@ function bindElements() {
   ui.btnPairingCancel = document.querySelector("#btn-pairing-cancel");
   ui.windowsInputCard = document.querySelector("#windows-input-card");
   ui.windowsInputStatus = document.querySelector("#windows-input-status");
+  ui.windowsInputApproval = document.querySelector("#windows-input-approval");
   ui.btnWinService = document.querySelector("#btn-win-service");
   ui.licenseTierBadge = document.querySelector("#license-tier-badge");
   ui.licenseStatusText = document.querySelector("#license-status-text");
@@ -1863,6 +1865,10 @@ function renderWindowsInputStatus() {
       ui.windowsInputStatus.className = "setting-help uac-status uac-status--disabled";
       ui.windowsInputStatus.textContent = "Disabled — admin prompts will freeze remote input.";
     }
+  }
+
+  if (ui.windowsInputApproval) {
+    ui.windowsInputApproval.hidden = status.service_installed;
   }
 
   if (ui.btnWinService) {
