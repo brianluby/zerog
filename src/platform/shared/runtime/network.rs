@@ -29,7 +29,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::core::events::PROTOCOL_VERSION;
 use crate::core::platform::ThroughputMetrics;
@@ -214,6 +214,16 @@ impl PeerTraffic {
             .outbound_input
             .lock()
             .expect("outbound_input lock poisoned") = None;
+    }
+
+    pub(crate) fn release_driven_peer(&self) {
+        let session = self.outbound_input_session();
+        self.stop_outbound_input();
+        if let Some(session) = session
+            && let Err(error) = self.send_to(session.target, vec![Event::ReleaseControl])
+        {
+            debug!(error = %error, peer = %session.target, "failed to release driven peer");
+        }
     }
 
     pub(crate) fn set_swap_alt_cmd(&self, swap: bool) {

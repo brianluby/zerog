@@ -290,6 +290,7 @@ pub struct TestInjectionState {
     fail_mouse_move: AtomicBool,
     fail_cursor_hidden: AtomicBool,
     caps_lock: AtomicBool,
+    peer_driving: AtomicBool,
 }
 
 impl TestInjectionState {
@@ -459,6 +460,10 @@ impl EventInjection for TestInjection {
     fn release_all_keys(&self) -> Result<()> {
         self.state.push_call(InjectedCall::AllKeysReleased);
         Ok(())
+    }
+
+    fn set_peer_driving(&self, driving: bool) {
+        self.state.peer_driving.store(driving, Ordering::SeqCst);
     }
 
     fn declare_user_activity(&self) -> Result<()> {
@@ -907,6 +912,14 @@ impl TestPeer {
 
     pub fn stop(&self) -> Result<()> {
         self.engine.stop()
+    }
+
+    pub fn peer_driving(&self) -> bool {
+        self.injection.peer_driving.load(Ordering::SeqCst)
+    }
+
+    pub fn emergency_unlock(&self) -> Result<()> {
+        SessionEngine::emergency_unlock(&self.engine)
     }
 
     pub fn configure_runtime(
@@ -1565,7 +1578,8 @@ mod tests {
                 vec![
                     InjectedCall::AllKeysReleased,
                     InjectedCall::CursorUnlocked,
-                    InjectedCall::CursorHidden { hidden: false }
+                    InjectedCall::CursorHidden { hidden: false },
+                    InjectedCall::AllKeysReleased
                 ]
             );
             assert_eq!(DEFAULT_MAX_EVENTS_PER_PACKET, 32);

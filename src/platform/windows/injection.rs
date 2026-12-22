@@ -91,13 +91,6 @@ impl WindowsEventInjection {
         }
     }
 
-    /// Called before every injected pointer move, since a peer is driving.
-    fn show_pointer_if_no_mouse(&self) {
-        if let Some(forced_cursor) = &self.forced_cursor {
-            forced_cursor.show_if_no_mouse();
-        }
-    }
-
     fn send_mouse_input(&self, mut input: INPUT) -> Result<()> {
         if self.dry_run {
             return Ok(());
@@ -153,7 +146,6 @@ impl WindowsEventInjection {
 impl EventInjection for WindowsEventInjection {
     fn inject_mouse_move(&self, x: i32, y: i32) -> Result<()> {
         let (dx, dy) = self.normalized_absolute_coords(x, y)?;
-        self.show_pointer_if_no_mouse();
 
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -173,7 +165,6 @@ impl EventInjection for WindowsEventInjection {
     }
 
     fn inject_mouse_move_relative(&self, dx: i32, dy: i32) -> Result<()> {
-        self.show_pointer_if_no_mouse();
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -413,6 +404,16 @@ impl EventInjection for WindowsEventInjection {
             }
         }
         Ok(())
+    }
+
+    fn set_peer_driving(&self, driving: bool) {
+        if let Some(forced_cursor) = &self.forced_cursor {
+            if driving {
+                forced_cursor.show_if_no_mouse();
+            } else {
+                forced_cursor.restore();
+            }
+        }
     }
 
     fn declare_user_activity(&self) -> Result<()> {

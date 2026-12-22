@@ -492,6 +492,7 @@ impl SessionRun {
                 .restore_local(self.injection.as_ref(), None)
                 .err();
         }
+        let _ = self.injection.release_all_keys();
         if stop_error.is_none() {
             stop_error = restore_error;
         }
@@ -504,7 +505,7 @@ impl SessionRun {
     pub(crate) fn emergency_unlock(&self) -> Result<()> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = state.running.as_ref() {
-            running.network.stop_outbound_input();
+            running.network.release_driven_peer();
             let (pending_handoff, runtime_recovery) =
                 running.mode_phase.take_pending_handoff_and_recovery();
             let recovery = runtime_recovery
@@ -886,6 +887,9 @@ impl SessionRun {
                 .remove_by_addr(record.addr);
             running.network.clear_conn_addrs(peer_id);
             running.network.remove_peer(peer_id);
+            if controls_cursor {
+                let _ = self.injection.release_all_keys();
+            }
             self.replace_runtime_layout(&state, running.network.active_target());
         }
         info!(

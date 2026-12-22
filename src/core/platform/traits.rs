@@ -122,6 +122,8 @@ pub trait EventInjection: Send + Sync {
         Ok(())
     }
 
+    fn set_peer_driving(&self, _driving: bool) {}
+
     fn declare_user_activity(&self) -> Result<()> {
         Ok(())
     }

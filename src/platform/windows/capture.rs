@@ -66,6 +66,8 @@ struct CallbackState {
 static CALLBACK_STATE: OnceLock<Mutex<Option<CallbackState>>> = OnceLock::new();
 static RECENT_KEYBOARD_EVENTS: OnceLock<Mutex<VecDeque<RecordedKeyboardEvent>>> = OnceLock::new();
 
+static LOCALLY_HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
+
 const KEYBOARD_DEDUP_WINDOW: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +165,7 @@ impl EventCapture for WindowsEventCapture {
         if self.state.installed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        LOCALLY_HELD_BUTTONS.store(0, Ordering::Relaxed);
 
         recent_keyboard_events()
             .lock()
@@ -673,7 +676,11 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 let (event, deliver_locally) = if let Ok(guard) = callback_state().lock() {
                     if let Some(state) = guard.as_ref() {
                         let event = message_to_event(wparam as u32, hook);
-                        let deliver = should_deliver_locally(&state.capture_policy);
+                        let deliver = should_deliver_mouse_event_locally(
+                            event.as_ref(),
+                            should_deliver_locally(&state.capture_policy),
+                            &LOCALLY_HELD_BUTTONS,
+                        );
                         (event, deliver)
                     } else {
                         (None, true)
@@ -885,6 +892,23 @@ fn is_emergency_escape_combo(message: u32, hook: &KBDLLHOOKSTRUCT) -> bool {
 
 fn should_deliver_locally(capture_policy: &Arc<AtomicU8>) -> bool {
     !CapturePolicy::from_u8(capture_policy.load(Ordering::Acquire)).suppresses_local_delivery()
+}
+
+fn should_deliver_mouse_event_locally(
+    event: Option<&CapturedInputEvent>,
+    policy_delivers: bool,
+    locally_held: &AtomicU8,
+) -> bool {
+    let Some(CapturedInputEvent::MouseButton { button, pressed }) = event else {
+        return policy_delivers;
+    };
+    let mask = 1u8 << button;
+    if *pressed && policy_delivers {
+        locally_held.fetch_or(mask, Ordering::Relaxed);
+        return true;
+    }
+    let was_held = locally_held.fetch_and(!mask, Ordering::Relaxed) & mask != 0;
+    policy_delivers || (!pressed && was_held)
 }
 
 fn message_to_event(message: u32, hook: &MSLLHOOKSTRUCT) -> Option<CapturedInputEvent> {
@@ -1192,6 +1216,7 @@ mod tests {
     use super::{
         KeyboardEventSignature, is_lock_key, keyboard_message_to_event, raw_keyboard_event,
         raw_mouse_delta, recent_keyboard_events, record_keyboard_event, should_deliver_locally,
+        should_deliver_mouse_event_locally,
         vk_to_media_hid, vk_to_modifier_hid, windows_scancode_to_hid,
     };
     use crate::platform::{CapturePolicy, CapturedInputEvent};
@@ -1389,6 +1414,31 @@ mod tests {
 
         capture_policy.store(CapturePolicy::DeliverLocally as u8, Ordering::Relaxed);
         assert!(should_deliver_locally(&capture_policy));
+    }
+
+    #[test]
+    fn button_release_is_delivered_wherever_its_press_was() {
+        let held = AtomicU8::new(0);
+        let deliver = |button, pressed, policy_delivers| {
+            should_deliver_mouse_event_locally(
+                Some(&CapturedInputEvent::MouseButton { button, pressed }),
+                policy_delivers,
+                &held,
+            )
+        };
+
+        assert!(deliver(0, true, true));
+        assert!(!deliver(1, true, false));
+        assert!(!deliver(1, false, false));
+        assert!(deliver(0, false, false));
+
+        assert!(!deliver(0, true, false));
+        assert!(!deliver(0, false, false));
+
+        assert!(deliver(4, true, true));
+        assert!(deliver(4, false, true));
+        assert!(!deliver(4, false, false));
+        assert!(!should_deliver_mouse_event_locally(None, false, &held));
     }
 
     #[test]

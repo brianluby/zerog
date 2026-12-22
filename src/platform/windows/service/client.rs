@@ -224,6 +224,10 @@ impl EventInjection for ServiceBackedInjection {
         self.fallback.release_all_keys()
     }
 
+    fn set_peer_driving(&self, driving: bool) {
+        self.fallback.set_peer_driving(driving);
+    }
+
     fn declare_user_activity(&self) -> Result<()> {
         self.fallback.declare_user_activity()
     }

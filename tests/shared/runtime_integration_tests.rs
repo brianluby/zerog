@@ -2326,3 +2326,128 @@ fn failed_remote_transition_releases_receiving_peer() -> Result<()> {
         Ok(())
     })
 }
+
+fn drive_b_with_button_held() -> Result<TestPeerPair> {
+    let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
+    drive_to_edge(&pair.a, PeerEdge::Right, 540)?;
+    pair.a
+        .wait_for_mode(TransferMode::RemoteControl, DEFAULT_WAIT_TIMEOUT)?;
+    pair.a.emit_captured(mouse_button(0, true))?;
+    pair.b
+        .wait_for_calls("remote button press", DEFAULT_WAIT_TIMEOUT, |calls| {
+            calls.contains(&InjectedCall::MouseButton {
+                button: 0,
+                pressed: true,
+            })
+        })?;
+    pair.b.clear_injected();
+    Ok(pair)
+}
+
+#[test]
+#[serial]
+fn emergency_chord_releases_input_held_on_the_driven_peer() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = drive_b_with_button_held()?;
+
+        for keycode in [0xE0, 0xE2, 0xE1, 0x29] {
+            pair.a.emit_captured(key_press(keycode))?;
+        }
+        pair.a
+            .wait_for_mode(TransferMode::LocalControl, DEFAULT_WAIT_TIMEOUT)?;
+
+        pair.b.wait_for_calls(
+            "input release after the driver's emergency chord",
+            DEFAULT_WAIT_TIMEOUT,
+            |calls| calls.contains(&InjectedCall::AllKeysReleased),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[serial]
+fn emergency_unlock_command_releases_input_held_on_the_driven_peer() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = drive_b_with_button_held()?;
+
+        pair.a.emergency_unlock()?;
+
+        pair.b.wait_for_calls(
+            "input release after the driver's unlock command",
+            DEFAULT_WAIT_TIMEOUT,
+            |calls| calls.contains(&InjectedCall::AllKeysReleased),
+        )?;
+        Ok(())
+    })
+}
+
+#[test]
+#[serial]
+fn stopping_a_driven_peer_releases_input_after_its_last_injected_event() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = drive_b_with_button_held()?;
+
+        pair.b.stop()?;
+
+        let calls = pair.b.take_injected();
+        assert_eq!(calls.last(), Some(&InjectedCall::AllKeysReleased), "{calls:?}");
+        Ok(())
+    })
+}
+
+#[test]
+#[serial]
+fn peer_driving_is_reported_only_while_a_peer_has_the_cursor() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
+        let wait_for_driving = |label: &str, expected: bool| {
+            wait_until(
+                label,
+                DEFAULT_WAIT_TIMEOUT,
+                DEFAULT_WAIT_POLL,
+                || pair.b.peer_driving() == expected,
+                || pair.b.debug_snapshot(),
+            )
+        };
+
+        for _ in 0..2 {
+            drive_to_edge(&pair.a, PeerEdge::Right, 540)?;
+            wait_for_driving("peer driving after handoff", true)?;
+            assert!(!pair.a.peer_driving());
+
+            pair.a.emergency_unlock()?;
+            wait_for_driving("peer driving cleared after unlock", false)?;
+            std::thread::sleep(TRANSITION_COOLDOWN_WAIT);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[serial]
+fn removing_the_driving_peer_releases_input_after_its_last_injected_event() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = drive_b_with_button_held()?;
+
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| pair.b.remove_peer(&pair.a.peer_id));
+            while !removal.is_finished() {
+                let _ = pair.a.emit_captured(mouse_button(0, true));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            removal.join().unwrap()
+        })?;
+        std::thread::sleep(MODE_STABILITY_WAIT);
+
+        let calls = pair.b.take_injected();
+        let last_press = calls.iter().rposition(|call| {
+            matches!(call, InjectedCall::MouseButton { pressed: true, .. })
+        });
+        let last_release = calls
+            .iter()
+            .rposition(|call| *call == InjectedCall::AllKeysReleased);
+        assert!(last_release > last_press, "{calls:?}");
+        Ok(())
+    })
+}

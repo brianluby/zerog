@@ -419,6 +419,8 @@ impl InputLoopState {
 
         if self.last_timeout_check.elapsed() >= TIMEOUT_CHECK_INTERVAL {
             run_timeout_check(ctx, endpoint, &mut self.motion.smoother);
+            ctx.injection
+                .set_peer_driving(ctx.mode_phase.receiving_session().is_some());
             endpoint.prune_closed();
             self.last_timeout_check = Instant::now();
         }
@@ -692,7 +694,7 @@ pub(crate) fn perform_emergency_unlock(ctx: &ThreadContext) {
         handoff_id = handoff.as_ref().map(|value| value.motion_session_id),
         "emergency unlock triggered: restoring local control"
     );
-    ctx.network.stop_outbound_input();
+    ctx.network.release_driven_peer();
     ctx.mode_phase.clear_pressed_buttons();
     ctx.crossing.forget();
     let choice = super::RecoveryChoice::new(&ctx.mode_phase, &ctx.extent);

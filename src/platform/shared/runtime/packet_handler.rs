@@ -664,6 +664,7 @@ fn complete_handoff(
         "transfer mode transitioned"
     );
     ctx.network.stop_outbound_input();
+    ctx.injection.set_peer_driving(true);
 
     motion.smoother.activate();
     let sender_bounds = ctx.network.peer_display_bounds(&handoff.sender_peer_id);
