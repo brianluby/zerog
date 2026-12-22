@@ -111,6 +111,7 @@ pub(crate) struct ClipboardSyncState {
     pub(crate) last_hash: Option<u64>,
     pub(crate) suppress_next: bool,
     pub(crate) clock_timestamp: u64,
+    pub(crate) clock_hash: Option<u64>,
     pub(crate) pending: Option<PendingAck>,
     pub(crate) retry: RetryTracking,
     pub(crate) stopped: bool,
@@ -263,6 +264,7 @@ impl ClipboardSync {
                 last_hash: None,
                 suppress_next: false,
                 clock_timestamp: 0,
+                clock_hash: None,
                 pending: None,
                 retry: RetryTracking::default(),
                 stopped: false,
@@ -382,6 +384,7 @@ impl ClipboardSync {
             }
             let ts = std::cmp::max(now, state.clock_timestamp.saturating_add(1));
             state.clock_timestamp = ts;
+            state.clock_hash = Some(hash);
             state.mode = SyncMode::AwaitingAck(sequence);
             state.pending = Some(PendingAck {
                 sequence,
@@ -433,41 +436,6 @@ impl ClipboardSync {
             }
         }
 
-        enum Reject {
-            Older,
-            EqualLower,
-        }
-        let reject = {
-            let state = self.lock();
-            if message.timestamp < state.clock_timestamp {
-                Some(Reject::Older)
-            } else if message.timestamp == state.clock_timestamp
-                && matches!(state.last_hash, Some(h) if message.content_hash < h)
-            {
-                Some(Reject::EqualLower)
-            } else {
-                None
-            }
-        };
-        match reject {
-            Some(Reject::Older) => {
-                tracing::debug!(
-                    timestamp = message.timestamp,
-                    "ignoring remote clipboard: older timestamp"
-                );
-                return;
-            }
-            Some(Reject::EqualLower) => {
-                tracing::debug!(
-                    timestamp = message.timestamp,
-                    hash = message.content_hash,
-                    "ignoring remote clipboard: equal timestamp with lower/equal hash"
-                );
-                return;
-            }
-            None => {}
-        }
-
         if compute_hash(&message.content) != message.content_hash {
             tracing::warn!("Clipboard hash mismatch, ignoring");
             return;
@@ -475,16 +443,25 @@ impl ClipboardSync {
 
         let previous_hash = {
             let mut state = self.lock();
+            let incoming = (message.timestamp, Some(message.content_hash));
+            if incoming < (state.clock_timestamp, state.clock_hash) {
+                tracing::debug!(
+                    timestamp = message.timestamp,
+                    hash = message.content_hash,
+                    clock_timestamp = state.clock_timestamp,
+                    "ignoring remote clipboard: superseded by newer or tie-winning content"
+                );
+                return;
+            }
+            state.clock_timestamp = message.timestamp;
+            state.clock_hash = Some(message.content_hash);
             if state.last_hash == Some(message.content_hash) {
-                state.clock_timestamp =
-                    std::cmp::max(state.clock_timestamp, message.timestamp);
                 drop(state);
                 tracing::debug!(hash = message.content_hash, "remote clipboard already applied");
                 self.send_ack(message.sequence, message.content_hash);
                 return;
             }
             let previous = state.last_hash;
-            state.clock_timestamp = std::cmp::max(state.clock_timestamp, message.timestamp);
             state.last_hash = Some(message.content_hash);
             state.suppress_next = true;
             state.mode = SyncMode::Syncing;
@@ -891,6 +868,30 @@ mod tests {
         fx.sync.on_clipboard_text(text_msg("newer", 3, 2000));
         assert_eq!(fx.backend.set_calls.lock().unwrap().len(), 1);
         assert_eq!(fx.sender.acks.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn simultaneous_copies_with_equal_timestamps_converge() {
+        let a = fixture("Alpha", 1, 1000);
+        let b = fixture("Beta", 1, 1000);
+        a.sync.poll_tick();
+        b.sync.poll_tick();
+        let from_a = a.sender.texts.lock().unwrap()[0].clone();
+        let from_b = b.sender.texts.lock().unwrap()[0].clone();
+        assert_eq!(from_a.timestamp, from_b.timestamp);
+
+        for _ in 0..2 {
+            a.sync.on_clipboard_text(from_b.clone());
+            b.sync.on_clipboard_text(from_a.clone());
+        }
+
+        let winner = if from_a.content_hash > from_b.content_hash {
+            &from_a
+        } else {
+            &from_b
+        };
+        assert_eq!(a.backend.current().as_ref(), Some(&winner.content));
+        assert_eq!(b.backend.current().as_ref(), Some(&winner.content));
     }
 
     #[test]
