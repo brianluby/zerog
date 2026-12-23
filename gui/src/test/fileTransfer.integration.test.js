@@ -268,4 +268,27 @@ describe("File transfer GUI integration", () => {
     });
     expect(document.querySelector(".layout-transfer-label")?.textContent).toBe("Receiving 50%");
   });
+
+  it("declines incoming offers without a Pro license", async () => {
+    let rejectedTransferId = null;
+    await setupWithPeers([buildLocalPeer(), buildPeer({ peer_id: "peer-b", name: "Laptop" })], {
+      get_license_status: () => ({ status: "free" }),
+      reject_file_transfer: (payload) => {
+        rejectedTransferId = payload.transferId;
+      },
+    });
+
+    await eventListeners.get("file-transfer-offer")({
+      payload: {
+        transfer_id: "tx-free-1",
+        sender_peer_id: "peer-b",
+        sender_name: "Laptop",
+        files: [{ id: "f-1", name: "photo.jpg", size: 2048 }],
+        total_size: 2048,
+      },
+    });
+
+    expect(rejectedTransferId).toBe("tx-free-1");
+    expect(document.querySelector('[data-transfer-id="tx-free-1"]')).toBeNull();
+  });
 });

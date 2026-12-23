@@ -184,4 +184,32 @@ describe("Software updater integration", () => {
     expect(statusText.textContent).toContain("Update check failed: Network unreachable");
     expect(checkBtn.disabled).toBe(false);
   });
+
+  it("does not restart when a downloaded update is found again", async () => {
+    let restarts = 0;
+    let installs = 0;
+    registerCommand("check_for_updates", () => ({
+      available: true,
+      current_version: "1.0.0",
+      version: "1.1.0",
+      date: null,
+      body: null,
+    }));
+    registerCommand("install_update", () => {
+      installs += 1;
+    });
+    registerCommand("restart_app", () => {
+      restarts += 1;
+    });
+    const checkBtn = getButton("#btn-check-updates");
+
+    checkBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+    checkBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(installs).toBe(1);
+    expect(restarts).toBe(0);
+    expect(getButton("#btn-install-update").textContent).toBe("Restart Now");
+  });
 });

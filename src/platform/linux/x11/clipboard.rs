@@ -5,6 +5,7 @@
 //! clipboard is not available as there's no standardized protocol.
 
 use crate::core::platform::traits::{ClipboardError, ClipboardManager};
+use crate::platform::linux::bounded_command::{capture_output, feed_input};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -48,15 +49,18 @@ const TEXT_X11_TARGETS: &[&str] = &[
     "STRING",
 ];
 
-fn read_targets() -> Option<String> {
-    let output = Command::new("xclip")
-        .args(["-selection", "clipboard", "-o", "-t", "TARGETS"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+fn read_targets() -> Result<Option<String>, ClipboardError> {
+    let output = capture_output(Command::new("xclip").args([
+        "-selection",
+        "clipboard",
+        "-o",
+        "-t",
+        "TARGETS",
+    ]))?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
 fn text_target(targets: &str) -> Option<&'static str> {
@@ -86,17 +90,20 @@ impl ClipboardManager for X11ClipboardManager {
             ClipboardError::PlatformError("Failed to acquire clipboard lock".into())
         })?;
 
-        let Some(targets) = read_targets() else {
+        let Some(targets) = read_targets()? else {
             return Ok(None);
         };
         let Some(target) = text_target(&targets) else {
             return Ok(None);
         };
 
-        let output = Command::new("xclip")
-            .args(["-selection", "clipboard", "-o", "-t", target])
-            .output()
-            .map_err(|e| ClipboardError::PlatformError(format!("xclip failed: {}", e)))?;
+        let output = capture_output(Command::new("xclip").args([
+            "-selection",
+            "clipboard",
+            "-o",
+            "-t",
+            target,
+        ]))?;
 
         if output.status.success() {
             let text = decode_text(target, output.stdout);
@@ -115,22 +122,11 @@ impl ClipboardManager for X11ClipboardManager {
             ClipboardError::PlatformError("Failed to acquire clipboard lock".into())
         })?;
 
-        let mut child = Command::new("xclip")
-            .args(["-selection", "clipboard", "-i"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| ClipboardError::PlatformError(format!("xclip spawn failed: {}", e)))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin
-                .write_all(content.as_bytes())
-                .map_err(|e| ClipboardError::PlatformError(format!("xclip stdin failed: {}", e)))?;
-        }
-
-        let status = child
-            .wait()
-            .map_err(|e| ClipboardError::PlatformError(format!("xclip wait failed: {}", e)))?;
+        let status = feed_input(
+            Command::new("xclip").args(["-selection", "clipboard", "-i"]),
+            content.as_bytes(),
+        )?
+        .status;
 
         if status.success() {
             Ok(())

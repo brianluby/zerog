@@ -335,8 +335,8 @@ impl CertificateStore {
 
         for (peer_id, fingerprint) in &self.known_peers {
             toml_content.push_str(&format!(
-                "\"{}\" = \"{}\"\n",
-                peer_id,
+                "{} = \"{}\"\n",
+                toml::Value::String(peer_id.clone()),
                 fingerprint_to_persisted(fingerprint)
             ));
         }

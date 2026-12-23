@@ -176,6 +176,6 @@ fn trace_preset_keeps_runtime_trace_visibility_opt_in() {
     assert!(
         LogPreset::Trace
             .filter_directive()
-            .contains("runtime_threads=trace")
+            .contains("shared::runtime=trace")
     );
 }

@@ -62,4 +62,25 @@ describe("Pairing dialog authentication code", () => {
 
     expect(document.querySelector("#pairing-peer-code-block").hidden).toBe(true);
   });
+
+  it("shows simultaneous pairing requests one at a time", async () => {
+    await showPairingRequest({ code: "123456", can_respond: true });
+    fireEvent("pairing-requested", {
+      peer_id: "peer-second",
+      name: "Second Machine",
+      platform: "linux",
+      code: "654321",
+      can_respond: true,
+    });
+    expect(getTextContent("#pairing-peer-name")).toBe("Remote Machine");
+    expect(getTextContent("#pairing-peer-code")).toBe("123 456");
+
+    document.querySelector("#btn-pairing-block").click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getTextContent("#pairing-peer-name")).not.toBe("Second Machine");
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(getTextContent("#pairing-peer-name")).toBe("Second Machine");
+    expect(getTextContent("#pairing-peer-code")).toBe("654 321");
+  });
 });

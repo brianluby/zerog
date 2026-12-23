@@ -1,6 +1,6 @@
 ﻿use crate::core::api::{ConfigSnapshot, PeerRefSnapshot};
 use crate::core::events::LayoutPlacement;
-use crate::core::layout::{ContactList, PeerEdgeChoice};
+use crate::core::layout::PeerEdgeChoice;
 use crate::core::peer_state::PeerRuntimeStateSnapshot;
 use crate::core::platform::EdgeAssignments;
 use crate::core::platform::engine::SessionEvent;
@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -23,9 +23,7 @@ use crate::core::platform::ThroughputMetrics;
 use crate::core::platform::traits::{ClipboardManager, NetworkState as NetworkStateTrait};
 use crate::events::{Event, LayoutUpdateEvent};
 use crate::platform::shared::cursor_state::ModePhase;
-use crate::platform::shared::layout_state::{
-    ContactBook, RuntimeContact, runtime_contacts_for_peers,
-};
+use crate::platform::shared::layout_state::{ContactBook, ContactInputs};
 use crate::platform::shared::runtime::{InputTurn, PeerTraffic, join_input_turn};
 use crate::platform::shared::transition::DisplayExtent;
 use crate::platform::{DisplayBounds, DisplayManager, EventInjection, PeerEdge, TransferMode};
@@ -160,81 +158,36 @@ impl SessionRun {
             .is_some()
     }
 
-    fn resolved_runtime_contacts(&self, state: &SessionState) -> Vec<RuntimeContact> {
-        let local_bounds = self.display.get_virtual_bounds().ok();
-        let peer_bounds = state
-            .peers
-            .iter()
-            .filter_map(|(peer_id, record)| {
-                record
-                    .display_bounds
-                    .map(|bounds| (peer_id.clone(), bounds))
-            })
-            .collect::<HashMap<_, _>>();
-        let peer_addrs = state
-            .peers
-            .iter()
-            .map(|(peer_id, record)| (peer_id.clone(), record.addr))
-            .collect::<HashMap<_, _>>();
-        let bootstrap: Vec<PeerEdgeChoice> = state
-            .peers
-            .iter()
-            .map(|(peer_id, record)| PeerEdgeChoice {
-                peer_id: peer_id.clone(),
-                edge: record.edge,
-            })
-            .collect();
-        let connected_peer_ids: Vec<String> = peer_addrs.keys().cloned().collect();
-        let here_bounds =
-            local_bounds.unwrap_or_else(|| DisplayBounds::reported_or_default(None, None));
-        let peer_bounds: Vec<(String, DisplayBounds)> =
-            peer_bounds.into_iter().collect();
-        let no_placements: Vec<LayoutPlacement> = Vec::new();
-        let placements = state
-            .layout_config
-            .as_ref()
-            .map(|config| &config.placements)
-            .unwrap_or(&no_placements);
-        let contacts = ContactList::build(
-            placements,
-            &here_bounds,
-            &peer_bounds,
-            &connected_peer_ids,
-            &bootstrap,
-        );
-        runtime_contacts_for_peers(&contacts, &peer_addrs)
-    }
-
-    fn layout_update_for_config(
-        &self,
-        config: &ConfigSnapshot,
-        local_peer: Option<&PeerRefSnapshot>,
-    ) -> Option<LayoutUpdateEvent> {
-        if config.placements.is_empty() {
-            return None;
+    fn contact_inputs(state: &SessionState) -> ContactInputs {
+        ContactInputs {
+            placements: state
+                .layout_config
+                .as_ref()
+                .map(|config| config.placements.clone())
+                .unwrap_or_default(),
+            peer_bounds: state
+                .peers
+                .iter()
+                .filter_map(|(peer_id, record)| {
+                    record
+                        .display_bounds
+                        .map(|bounds| (peer_id.clone(), bounds))
+                })
+                .collect(),
+            peer_addrs: state
+                .peers
+                .iter()
+                .map(|(peer_id, record)| (peer_id.clone(), record.addr))
+                .collect(),
+            bootstrap: state
+                .peers
+                .iter()
+                .map(|(peer_id, record)| PeerEdgeChoice {
+                    peer_id: peer_id.clone(),
+                    edge: record.edge,
+                })
+                .collect(),
         }
-        let local_peer = local_peer?;
-        let mut placements = config.placements.clone();
-        if !placements
-            .iter()
-            .any(|placement| placement.peer_id == local_peer.peer_id)
-        {
-            placements.push(LayoutPlacement {
-                peer_id: local_peer.peer_id.clone(),
-                peer_label: local_peer.name.clone(),
-                x: 0,
-                y: 0,
-            });
-        }
-        Some(LayoutUpdateEvent {
-            version: 0,
-            editor_id: self.source_marker,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            placements,
-        })
     }
 
     fn add_local_layout_origin(&self, mut update: LayoutUpdateEvent) -> LayoutUpdateEvent {
@@ -258,8 +211,12 @@ impl SessionRun {
     }
 
     fn replace_runtime_layout(&self, state: &SessionState, _active_target: Option<SocketAddr>) {
-        let contacts = self.resolved_runtime_contacts(state);
-        self.contacts.replace(contacts);
+        let here_bounds = self
+            .display
+            .get_virtual_bounds()
+            .unwrap_or_else(|_| DisplayBounds::reported_or_default(None, None));
+        self.contacts
+            .replace(Self::contact_inputs(state), here_bounds);
     }
 
     fn local_identity(&self) -> Option<PeerRefSnapshot> {
@@ -355,11 +312,6 @@ impl SessionRun {
             network.set_keep_mouse_alive(cfg.keep_mouse_alive);
             network.set_release_tap_key(cfg.release_tap_key);
         }
-        network.set_current_layout_update(
-            layout_config
-                .as_ref()
-                .and_then(|cfg| self.layout_update_for_config(cfg, local_identity.as_ref())),
-        );
         for peer in &active_peers {
             network.add_peer(
                 &peer.peer.peer_id,
@@ -402,7 +354,7 @@ impl SessionRun {
 
         let running = Arc::new(AtomicBool::new(true));
         let input_turn = InputTurn::new();
-        input_turn.spawn(
+        let spawned = input_turn.spawn(
             self.platform_name,
             &*self.create_thread_display,
             Arc::clone(&self.injection),
@@ -417,7 +369,20 @@ impl SessionRun {
             config.movement_cadence_us,
             clipboard_sync.clone(),
             transfer_sync.clone(),
-        )?;
+        );
+        if let Err(error) = spawned {
+            if let Some(sync) = transfer_sync.as_ref() {
+                sync.stop();
+            }
+            if let Some(sync) = clipboard_sync.as_ref() {
+                sync.stop();
+            }
+            if let Some(task) = clipboard_task.as_ref() {
+                task.abort();
+            }
+            network.shutdown();
+            return Err(error);
+        }
         let threads = input_turn.into_handles();
 
         let announce_peers = active_peers
@@ -506,6 +471,15 @@ impl SessionRun {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = state.running.as_ref() {
             running.network.release_driven_peer();
+            if let Some((_, driver_addr, _)) = running.mode_phase.receiving_session() {
+                let _ = self.injection.release_all_keys();
+                if let Err(error) = running
+                    .network
+                    .send_to(driver_addr, vec![Event::ReleaseControl])
+                {
+                    tracing::debug!(error = %error, "failed to tell the driving peer its session ended");
+                }
+            }
             let (pending_handoff, runtime_recovery) =
                 running.mode_phase.take_pending_handoff_and_recovery();
             let recovery = runtime_recovery
@@ -621,7 +595,7 @@ impl crate::core::platform::SessionEngine for SessionRun {
             .runtime_network()
             .ok_or_else(|| anyhow!("network runtime is not active"))?;
         let update = self.add_local_layout_origin(update);
-        network.set_current_layout_update(Some(update.clone()));
+        network.record_layout_edit(update.clone());
         network.flush_batch_now()?;
         network.broadcast(vec![Event::LayoutUpdate { update }])?;
         Ok(())
@@ -686,15 +660,11 @@ impl crate::core::platform::SessionEngine for SessionRun {
                 sync.set_sharing(config.share_clipboard);
             }
         }
-        let layout_update = self.layout_update_for_config(config, state.local_identity.as_ref());
         if let Some(active_target) = state
             .running
             .as_ref()
             .map(|running| running.network.active_target())
         {
-            if let Some(running) = state.running.as_ref() {
-                running.network.set_current_layout_update(layout_update);
-            }
             self.replace_runtime_layout(&state, active_target);
         }
         Ok(())
@@ -715,6 +685,7 @@ impl crate::core::platform::SessionEngine for SessionRun {
     fn close_duplicate(&self, conn: Arc<TrackedConnection>, reason: &[u8]) {
         if let Some(network) = self.runtime_network() {
             network.endpoint().close_duplicate(&conn, reason);
+            network.forget_unregistered_conn_addr(conn.addr());
         }
     }
 

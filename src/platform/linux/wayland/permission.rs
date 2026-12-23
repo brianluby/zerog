@@ -64,6 +64,9 @@ impl PermissionChecker for WaylandPermissionChecker {
                 Some(ref p) => Arc::clone(p),
                 None => super::portal::get_or_create_portal_session()?,
             };
+            if let Some(reason) = portal.take_rd_failure() {
+                anyhow::bail!("{reason}");
+            }
             portal.create_rd_session()?;
             return Ok(());
         }

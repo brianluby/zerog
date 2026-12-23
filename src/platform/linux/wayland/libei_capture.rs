@@ -23,20 +23,18 @@ use crate::platform::{CapturePolicy, CapturedInputEvent, PeerEdge};
 /// Captures mouse and keyboard events via the libei protocol, using an EIS
 /// file descriptor obtained from the xdg-desktop-portal InputCapture interface.
 pub(crate) struct LibeiCapture {
-    /// Event sender, used by the capture loop to forward events.
-    tx: mpsc::Sender<CapturedInputEvent>,
-    /// Event receiver, taken once by `take_event_receiver()`.
+    /// Event receiver, taken once per install by `take_event_receiver()`.
     rx: Mutex<Option<mpsc::Receiver<CapturedInputEvent>>>,
     /// Portal session providing the EIS fd.
     portal: Arc<PortalSession>,
-    /// Whether capture is currently installed (tap running).
-    installed: AtomicBool,
-    /// Shutdown signal for the capture task.
-    shutdown: Arc<AtomicBool>,
+    /// Shutdown signal of the running capture task, `None` when not installed.
+    active_shutdown: ActiveShutdown,
     peer_edge: PeerEdge,
     /// Capture policy published by the cursor runtime.
     capture_policy: Arc<AtomicU8>,
 }
+
+type ActiveShutdown = Arc<Mutex<Option<Arc<AtomicBool>>>>;
 
 static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -76,20 +74,15 @@ impl LibeiCapture {
         capture_policy: Arc<AtomicU8>,
     ) -> Result<Self> {
         let portal = portal::get_or_create_portal_session()?;
-        let (tx, rx) = mpsc::channel(capture_queue::EVENT_QUEUE_CAPACITY);
-
         Ok(Self {
-            tx,
-            rx: Mutex::new(Some(rx)),
+            rx: Mutex::new(None),
             portal,
-            installed: AtomicBool::new(false),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            peer_edge,
+            active_shutdown: ActiveShutdown::default(),            peer_edge,
             capture_policy,
         })
     }
 
-    /// Take the event receiver. Can only be called once.
+    /// Take the event receiver. Can only be called once per install.
     pub(crate) fn take_event_receiver(&self) -> Option<mpsc::Receiver<CapturedInputEvent>> {
         self.rx.lock().ok()?.take()
     }
@@ -100,7 +93,7 @@ impl LibeiCapture {
     /// performs the libei handshake, and spawns an async task that reads
     /// events from the EIS socket and converts them to `Event` values.
     pub(crate) fn install_tap(&self) -> Result<()> {
-        if self.installed.load(Ordering::Relaxed) {
+        if self.is_installed() {
             return Ok(());
         }
 
@@ -118,34 +111,38 @@ impl LibeiCapture {
 
         evdev_buttons::prime();
         let activation_rx = self.portal.take_ic_activation_rx();
-        let tx = self.tx.clone();
-        let shutdown = Arc::clone(&self.shutdown);
+        let (tx, rx) = mpsc::channel(capture_queue::EVENT_QUEUE_CAPACITY);
+        *self.rx.lock().unwrap_or_else(|error| error.into_inner()) = Some(rx);
+        let shutdown = Arc::new(AtomicBool::new(false));
         let capture_policy = Arc::clone(&self.capture_policy);
         let portal = Arc::clone(&self.portal);
-        self.shutdown.store(false, Ordering::SeqCst);
-        self.installed.store(true, Ordering::SeqCst);
+        let active_shutdown = Arc::clone(&self.active_shutdown);
+        *lock_active(&active_shutdown) = Some(Arc::clone(&shutdown));
 
         // Spawn the capture loop on the wayland async runtime.
-        wayland_runtime_handle().spawn(capture_loop(
-            eis_fd,
-            tx,
-            shutdown,
-            activation_rx,
-            capture_policy,
-            portal,
-            evdev_buttons::pointer_button_held,
-        ));
+        wayland_runtime_handle().spawn(async move {
+            capture_loop(
+                eis_fd,
+                tx,
+                Arc::clone(&shutdown),
+                activation_rx,
+                capture_policy,
+                Arc::clone(&portal),
+                evdev_buttons::pointer_button_held,
+            )
+            .await;
+            mark_capture_ended(&active_shutdown, &shutdown, &portal);
+        });
 
         Ok(())
     }
 
     /// Stop the capture loop.
     pub(crate) fn uninstall_tap(&self) -> Result<()> {
-        if !self.installed.load(Ordering::Relaxed) {
+        let Some(shutdown) = lock_active(&self.active_shutdown).take() else {
             return Ok(());
-        }
-        self.shutdown.store(true, Ordering::SeqCst);
-        self.installed.store(false, Ordering::SeqCst);
+        };
+        shutdown.store(true, Ordering::SeqCst);
         self.portal.release_ic(None);
         self.portal.close_ic_session();
         Ok(())
@@ -153,7 +150,31 @@ impl LibeiCapture {
 
     /// Check whether capture is currently installed.
     pub(crate) fn is_installed(&self) -> bool {
-        self.installed.load(Ordering::Relaxed)
+        lock_active(&self.active_shutdown).is_some()
+    }
+}
+
+fn lock_active(
+    active_shutdown: &ActiveShutdown,
+) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+    active_shutdown
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn mark_capture_ended(
+    active_shutdown: &ActiveShutdown,
+    ended: &Arc<AtomicBool>,
+    portal: &PortalSession,
+) {
+    let mut active = lock_active(active_shutdown);
+    if active
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, ended))
+    {
+        *active = None;
+        tracing::error!("Wayland input capture ended unexpectedly; restart sharing to resume it");
+        portal.close_ic_session();
     }
 }
 
@@ -595,15 +616,30 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn only_the_current_capture_loop_can_mark_capture_as_ended() {
+        let portal = super::PortalSession::with_consumed_sessions();
+        let current = Arc::new(AtomicBool::new(false));
+        let earlier = Arc::new(AtomicBool::new(true));
+        let active: super::ActiveShutdown =
+            Arc::new(super::Mutex::new(Some(Arc::clone(&current))));
+
+        super::mark_capture_ended(&active, &earlier, &portal);
+        assert!(super::lock_active(&active).is_some());
+        assert!(portal.ic_active());
+
+        super::mark_capture_ended(&active, &current, &portal);
+        assert!(super::lock_active(&active).is_none());
+        assert!(!portal.ic_active());
+    }
+
+    #[test]
     fn uninstalling_capture_invalidates_consumed_portal_session() {
         let portal = Arc::new(super::PortalSession::with_consumed_sessions());
-        let (tx, rx) = super::mpsc::channel(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
         let capture = super::LibeiCapture {
-            tx,
-            rx: super::Mutex::new(Some(rx)),
+            rx: super::Mutex::new(None),
             portal: Arc::clone(&portal),
-            installed: AtomicBool::new(true),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            active_shutdown: Arc::new(super::Mutex::new(Some(Arc::clone(&shutdown)))),
             peer_edge: crate::platform::PeerEdge::Right,
             capture_policy: Arc::new(super::AtomicU8::new(
                 crate::platform::CapturePolicy::DeliverLocally as u8,
@@ -615,7 +651,7 @@ mod tests {
         capture.uninstall_tap().unwrap();
 
         assert!(!capture.is_installed());
-        assert!(capture.shutdown.load(Ordering::SeqCst));
+        assert!(shutdown.load(Ordering::SeqCst));
         assert!(!portal.ic_active());
         assert!(portal.rd_active());
         capture.uninstall_tap().unwrap();

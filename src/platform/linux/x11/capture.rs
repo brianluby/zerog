@@ -13,6 +13,8 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xinput::ConnectionExt as XinputConnectionExt;
 use x11rb::protocol::xinput::{Device, EventMask, RawMotionEvent, XIEventMask};
 use x11rb::protocol::xproto::ConnectionExt as XprotoConnectionExt;
+use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+use x11rb::rust_connection::RustConnection;
 
 use super::marker;
 use crate::platform::shared::capture_queue;
@@ -23,6 +25,8 @@ const BUTTON1_MASK: u16 = 1 << 8;
 const BUTTON2_MASK: u16 = 1 << 9;
 const BUTTON3_MASK: u16 = 1 << 10;
 const KEYMAP_BYTES: usize = 32;
+pub(super) const FIRST_RAW_BUTTON: u8 = 4;
+const WHEEL_STEP: i32 = 120;
 
 pub(crate) struct X11EventCapture {
     state: Arc<CaptureState>,
@@ -68,13 +72,21 @@ impl EventCapture for X11EventCapture {
             return Ok(());
         }
 
+        let (conn, root) = match open_capture_connection() {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.state.installed.store(false, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+
         self.state.shutdown.store(false, Ordering::SeqCst);
         let (event_tx, event_rx) = mpsc::channel(capture_queue::EVENT_QUEUE_CAPACITY);
         let state = Arc::clone(&self.state);
 
         let worker = thread::Builder::new()
             .name("linux-x11-capture".to_string())
-            .spawn(move || run_capture_loop(state, event_tx))?;
+            .spawn(move || run_capture_loop(state, conn, root, event_tx))?;
 
         {
             let mut guard = self
@@ -136,31 +148,50 @@ fn local_delivery(capture_policy: &Arc<AtomicU8>) -> bool {
     !CapturePolicy::from_u8(capture_policy.load(Ordering::Acquire)).suppresses_local_delivery()
 }
 
-fn run_capture_loop(state: Arc<CaptureState>, event_tx: mpsc::Sender<CapturedInputEvent>) {
-    let Ok((conn, screen_num)) = x11rb::connect(None) else {
-        state.installed.store(false, Ordering::SeqCst);
-        return;
-    };
+fn open_capture_connection() -> Result<(RustConnection, u32)> {
+    let (conn, screen_num) = x11rb::connect(None)
+        .map_err(|error| anyhow!("failed to connect to X11 display server: {error}"))?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .ok_or_else(|| anyhow!("X11 screen index out of bounds"))?
+        .root;
+    install_raw_events(&conn, root)
+        .map_err(|error| anyhow!("XInput2 raw input capture is unavailable: {error}"))?;
+    Ok((conn, root))
+}
 
-    let Some(screen) = conn.setup().roots.get(screen_num) else {
-        state.installed.store(false, Ordering::SeqCst);
-        return;
-    };
-    let root = screen.root;
-
+fn run_capture_loop(
+    state: Arc<CaptureState>,
+    conn: RustConnection,
+    root: u32,
+    event_tx: mpsc::Sender<CapturedInputEvent>,
+) {
     let mut last_mask = 0u16;
     let mut last_keymap = [0u8; KEYMAP_BYTES];
     let mut modifiers = ModifierState::default();
+    let mut local_input_block = LocalInputBlock::default();
 
-    if let Err(error) = install_raw_motion(&conn, root) {
-        tracing::warn!(error = %error, "XInput2 raw motion capture unavailable");
-        state.installed.store(false, Ordering::SeqCst);
-        return;
-    }
     tracing::info!("X11 mouse capture using XInput2 raw motion");
 
     while !state.shutdown.load(Ordering::SeqCst) {
+        local_input_block.set(&conn, root, !local_delivery(&state.capture_policy));
+
         while let Ok(Some(event)) = conn.poll_for_event() {
+            let raw_button = match &event {
+                Event::XinputRawButtonPress(raw) => Some((raw.detail, true)),
+                Event::XinputRawButtonRelease(raw) => Some((raw.detail, false)),
+                _ => None,
+            };
+            if let Some((detail, pressed)) = raw_button {
+                if let Some(captured) = raw_button_event(detail, pressed)
+                    && !marker::take_injected_raw_button(detail, pressed)
+                {
+                    try_send(&event_tx, captured);
+                }
+                continue;
+            }
             if let Event::XinputRawMotion(raw) = event
                 && let Some((dx, dy)) = raw_motion_delta(&raw)
                 && let Ok(cookie) = conn.query_pointer(root)
@@ -242,8 +273,83 @@ fn run_capture_loop(state: Arc<CaptureState>, event_tx: mpsc::Sender<CapturedInp
     state.installed.store(false, Ordering::SeqCst);
 }
 
-fn install_raw_motion<C: Connection>(conn: &C, root: u32) -> Result<()> {
-    let version = conn.xinput_xi_query_version(2, 0)?.reply()?;
+#[derive(Default)]
+struct LocalInputBlock {
+    keyboard: bool,
+    pointer: bool,
+    failure_reported: bool,
+}
+
+impl LocalInputBlock {
+    fn set<C: Connection>(&mut self, conn: &C, root: u32, blocked: bool) {
+        if !blocked {
+            if self.keyboard || self.pointer {
+                let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+                let _ = conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                let _ = conn.flush();
+            }
+            *self = Self::default();
+            return;
+        }
+        if !self.keyboard {
+            self.keyboard = grab_keyboard(conn, root).unwrap_or(false);
+        }
+        if !self.pointer {
+            self.pointer = grab_pointer(conn, root).unwrap_or(false);
+        }
+        if !(self.keyboard && self.pointer) && !self.failure_reported {
+            self.failure_reported = true;
+            tracing::warn!("X11 input is held by another app; retrying to block local input");
+        }
+    }
+}
+
+fn grab_keyboard<C: Connection>(conn: &C, root: u32) -> Result<bool> {
+    let reply = conn
+        .grab_keyboard(
+            false,
+            root,
+            x11rb::CURRENT_TIME,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )?
+        .reply()?;
+    Ok(reply.status == GrabStatus::SUCCESS)
+}
+
+fn grab_pointer<C: Connection>(conn: &C, root: u32) -> Result<bool> {
+    let reply = conn
+        .grab_pointer(
+            false,
+            root,
+            x11rb::protocol::xproto::EventMask::NO_EVENT,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            x11rb::CURRENT_TIME,
+        )?
+        .reply()?;
+    Ok(reply.status == GrabStatus::SUCCESS)
+}
+
+fn raw_button_event(detail: u32, pressed: bool) -> Option<CapturedInputEvent> {
+    let wheel = |delta_x, delta_y| {
+        pressed.then_some(CapturedInputEvent::MouseWheel { delta_x, delta_y })
+    };
+    match detail {
+        4 => wheel(0, WHEEL_STEP),
+        5 => wheel(0, -WHEEL_STEP),
+        6 => wheel(-WHEEL_STEP, 0),
+        7 => wheel(WHEEL_STEP, 0),
+        8 => Some(CapturedInputEvent::MouseButton { button: 3, pressed }),
+        9 => Some(CapturedInputEvent::MouseButton { button: 4, pressed }),
+        _ => None,
+    }
+}
+
+fn install_raw_events<C: Connection>(conn: &C, root: u32) -> Result<()> {
+    let version = conn.xinput_xi_query_version(2, 1)?.reply()?;
     if version.major_version < 2 {
         return Err(anyhow!(
             "XInput2 version {} is not supported",
@@ -253,7 +359,11 @@ fn install_raw_motion<C: Connection>(conn: &C, root: u32) -> Result<()> {
 
     let masks = [EventMask {
         deviceid: u16::from(Device::ALL_MASTER),
-        mask: vec![XIEventMask::RAW_MOTION],
+        mask: vec![
+            XIEventMask::RAW_MOTION
+                | XIEventMask::RAW_BUTTON_PRESS
+                | XIEventMask::RAW_BUTTON_RELEASE,
+        ],
     }];
     conn.xinput_xi_select_events(root, &masks)?.check()?;
     conn.flush()?;
@@ -549,8 +659,29 @@ mod live_tests {
 #[cfg(test)]
 mod tests {
     use super::super::super::keycodes::evdev_to_hid;
-    use super::{raw_axis_value, raw_motion_delta, x11_keycode_to_hid};
+    use super::{raw_axis_value, raw_button_event, raw_motion_delta, x11_keycode_to_hid};
+    use crate::platform::CapturedInputEvent;
     use x11rb::protocol::xinput::{Fp3232, RawMotionEvent};
+
+    #[test]
+    fn wheel_and_side_buttons_are_captured() {
+        assert_eq!(
+            raw_button_event(4, true),
+            Some(CapturedInputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 120
+            })
+        );
+        assert_eq!(raw_button_event(4, false), None);
+        assert_eq!(
+            raw_button_event(9, false),
+            Some(CapturedInputEvent::MouseButton {
+                button: 4,
+                pressed: false
+            })
+        );
+        assert_eq!(raw_button_event(1, true), None);
+    }
 
     #[test]
     fn x11_keycode_to_hid_maps_common_keys() {

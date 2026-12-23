@@ -1,5 +1,8 @@
 use crate::events::{Event, MotionCheckpoint};
 use crate::platform::DisplayBounds;
+use crate::quic::TrackedConnection;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use super::smoother::MovementSmoother;
 
@@ -10,6 +13,49 @@ use super::smoother::MovementSmoother;
 pub(crate) struct SessionMotion {
     pub(crate) accumulator: MotionAccumulator,
     pub(crate) smoother: MovementSmoother,
+    pub(crate) control_order: ControlOrder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ControlKind {
+    Cursor,
+    Layout,
+}
+
+struct LastControl {
+    conn: Weak<TrackedConnection>,
+    seq: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct ControlOrder {
+    last: HashMap<(u64, ControlKind), LastControl>,
+}
+
+impl ControlOrder {
+    pub(crate) fn admit(
+        &mut self,
+        conn: &Arc<TrackedConnection>,
+        sender_id: u64,
+        kind: ControlKind,
+        seq: u32,
+    ) -> bool {
+        self.last.retain(|_, last| last.conn.strong_count() > 0);
+        if let Some(last) = self.last.get(&(sender_id, kind))
+            && std::ptr::eq(last.conn.as_ptr(), Arc::as_ptr(conn))
+            && !sequence_is_newer(seq, last.seq)
+        {
+            return false;
+        }
+        self.last.insert(
+            (sender_id, kind),
+            LastControl {
+                conn: Arc::downgrade(conn),
+                seq,
+            },
+        );
+        true
+    }
 }
 
 impl SessionMotion {
@@ -17,6 +63,7 @@ impl SessionMotion {
         Self {
             accumulator: MotionAccumulator::default(),
             smoother: MovementSmoother::new(),
+            control_order: ControlOrder::default(),
         }
     }
 

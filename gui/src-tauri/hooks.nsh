@@ -22,7 +22,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ExecWait 'net stop ZeroGInput'
+  ExecWait 'net stop zerog-input'
   ExecWait '"$INSTDIR\ZeroG.exe" --uninstall-service'
   Delete "$INSTDIR\zerog-input.exe"
   nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name=all program="$INSTDIR\ZeroG.exe"'

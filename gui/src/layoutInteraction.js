@@ -1,6 +1,7 @@
 import { getNodeSize } from "./layoutMath.js";
 import {
   getPeerById,
+  getRemotePeers,
   projectDragTarget,
   updateConfigPlacement,
 } from "./layoutModel.js";
@@ -45,7 +46,12 @@ export function createLayoutInteraction({
   onDragEnd,
 }) {
   function beginLayoutDrag(event) {
-    if (!state.config || !ui.layoutSvg || event.button !== 0) {
+    if (
+      !state.config ||
+      !ui.layoutSvg ||
+      event.button !== 0 ||
+      state.layoutDrag
+    ) {
       return;
     }
 
@@ -56,14 +62,19 @@ export function createLayoutInteraction({
       return;
     }
 
+    const grabPoint = clientToSvgPoint(
+      ui.layoutSvg,
+      event.clientX,
+      event.clientY,
+    );
     state.perf.dragMoveCount = 0;
     state.perf.dragStartTs = performance.now();
     state.perf.dragLastMoveTs = state.perf.dragStartTs;
     state.layoutDrag = {
       peerId,
       pointerId: event.pointerId,
-      offsetX: 0,
-      offsetY: 0,
+      offsetX: grabPoint.x - renderPlacement.x,
+      offsetY: grabPoint.y - renderPlacement.y,
       nodeSize: renderPlacement.size,
       peer: draggedPeer,
     };
@@ -77,12 +88,26 @@ export function createLayoutInteraction({
   let rafPending = false;
   let latestEvent = null;
 
+  function isDraggedPeerShown() {
+    return Boolean(
+      getPeerById(
+        getRemotePeers(state.peers, state.status),
+        state.layoutDrag.peerId,
+      ),
+    );
+  }
+
   function processLayoutDrag(event) {
     if (
       !state.layoutDrag ||
       !ui.layoutSvg ||
       state.layoutDrag.pointerId !== event.pointerId
     ) {
+      return;
+    }
+
+    if (!isDraggedPeerShown()) {
+      finishLayoutDrag(event.pointerId);
       return;
     }
 
@@ -181,12 +206,17 @@ export function createLayoutInteraction({
       latestEvent = null;
     }
     rafPending = false;
+    if (state.layoutDrag) {
+      finishLayoutDrag(event.pointerId);
+    }
+  }
 
+  function finishLayoutDrag(pointerId) {
     const draggedPeerId = state.layoutDrag.peerId;
     state.layoutDrag = null;
 
-    if (ui.layoutSvg?.hasPointerCapture(event.pointerId)) {
-      ui.layoutSvg.releasePointerCapture(event.pointerId);
+    if (ui.layoutSvg?.hasPointerCapture(pointerId)) {
+      ui.layoutSvg.releasePointerCapture(pointerId);
     }
     ui.layoutSvg?.classList.remove("layout-svg--dragging");
 

@@ -100,6 +100,14 @@ pub(crate) fn emit_rate_limit_rollup(
     }
 }
 
+pub(crate) fn refresh_topology(ctx: &ThreadContext, now_us: u64) {
+    match ctx.extent.refresh_topology_if_due(&*ctx.display, now_us) {
+        Ok(Some(bounds)) => ctx.contacts.rebuild_for(bounds),
+        Ok(None) => {}
+        Err(error) => debug!(error = %error, "failed to refresh display topology"),
+    }
+}
+
 pub(crate) struct InputTurn {
     thread_handles: Mutex<Vec<JoinHandle<()>>>,
 }

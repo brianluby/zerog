@@ -122,7 +122,9 @@ impl PlatformEngineTestExt for RuntimeEngineImpl {
             return Ok(());
         };
 
-        transition.refresh_topology_if_due(self.session.display(), u64::MAX)
+        transition
+            .refresh_topology_if_due(self.session.display(), u64::MAX)
+            .map(|_| ())
     }
 
     fn close_connection_to(&self, peer_id: &str) {

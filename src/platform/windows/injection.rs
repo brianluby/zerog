@@ -14,6 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
+use crate::platform::shared::pressed_keys::PressedKeys;
 use crate::platform::{DisplayManager, EventInjection};
 
 use super::display::{WindowsDisplayManager, virtual_rect_from_metrics};
@@ -40,6 +41,9 @@ const XBUTTON2: u32 = 0x0002;
 /// HID usage for Caps Lock; Windows toggles the system lock on this key event.
 const HID_KEY_CAPS_LOCK: u32 = 0x39;
 
+const HID_KEY_LANG5: u32 = 0x94;
+const VK_OEM_AUTO: u16 = 0xF3;
+
 /// Maximum value for normalized absolute coordinates (16-bit).
 const ABSOLUTE_AXIS_MAX: i32 = 65_535;
 
@@ -51,6 +55,7 @@ pub(crate) struct WindowsEventInjection {
     marker: usize,
     /// Tracks currently pressed modifier keys (bitmask).
     modifier_state: AtomicU16,
+    pressed_keys: PressedKeys,
     /// Tracks currently pressed mouse buttons (bitmask).
     pressed_buttons: AtomicU8,
     /// Shows the pointer while a peer drives a PC with no mouse attached.
@@ -86,6 +91,7 @@ impl WindowsEventInjection {
             marker,
             cursor_hidden: AtomicBool::new(false),
             modifier_state: AtomicU16::new(0),
+            pressed_keys: PressedKeys::default(),
             pressed_buttons: AtomicU8::new(0),
             forced_cursor: None,
         }
@@ -275,6 +281,8 @@ impl EventInjection for WindowsEventInjection {
 
         if let Some(bit) = modifier_hid_to_bit(keycode) {
             self.modifier_state.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.pressed_keys.press(keycode);
         }
 
         Ok(())
@@ -292,6 +300,8 @@ impl EventInjection for WindowsEventInjection {
 
         if let Some(bit) = modifier_hid_to_bit(keycode) {
             self.modifier_state.fetch_and(!bit, Ordering::Relaxed);
+        } else {
+            self.pressed_keys.release(keycode);
         }
 
         Ok(())
@@ -352,6 +362,10 @@ impl EventInjection for WindowsEventInjection {
     }
 
     fn release_all_keys(&self) -> Result<()> {
+        for keycode in self.pressed_keys.held() {
+            let _ = self.inject_key_release(keycode);
+        }
+
         for hid in 0xE0..=0xE7 {
             if let Ok(mut input) = keyboard_input_for_hid(hid, true) {
                 input.Anonymous.ki.dwExtraInfo = self.marker;
@@ -469,6 +483,8 @@ fn keyboard_input_for_hid(keycode: u32, key_up: bool) -> Result<INPUT> {
         modifier_hid_to_virtual_key(keycode)
     {
         (virtual_key, 0, 0)
+    } else if keycode == HID_KEY_LANG5 {
+        (VK_OEM_AUTO, 0, 0)
     } else {
         let (scancode, extra_flags) = hid_to_windows_scancode(keycode)
             .ok_or_else(|| anyhow!("unsupported HID keycode for Windows injection: {keycode}"))?;
@@ -807,6 +823,26 @@ mod tests {
         assert_eq!(modifier_hid_to_virtual_key(0xE6), Some(0xA5));
         assert_eq!(modifier_hid_to_virtual_key(0xE7), Some(0x5C));
         assert_eq!(modifier_hid_to_virtual_key(0x04), None);
+    }
+
+    #[test]
+    fn release_all_keys_releases_regular_keys() {
+        use crate::platform::EventInjection;
+        let injection = super::WindowsEventInjection::new_test();
+        injection.inject_key_press(0x04).unwrap();
+        injection.inject_key_press(0x2C).unwrap();
+        injection.inject_key_release(0x2C).unwrap();
+        assert_eq!(injection.pressed_keys.held(), vec![0x04]);
+        injection.release_all_keys().unwrap();
+        assert!(injection.pressed_keys.held().is_empty());
+    }
+
+    #[test]
+    fn japanese_mode_key_can_be_injected() {
+        use crate::platform::EventInjection;
+        let injection = super::WindowsEventInjection::new_test();
+        injection.inject_key_press(0x94).unwrap();
+        injection.inject_key_release(0x94).unwrap();
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Local self-injection suppression markers for X11.
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SUPPRESS_WINDOW_US: u64 = 25_000;
 
@@ -16,6 +17,8 @@ static LAST_BUTTON_AT_US: AtomicU64 = AtomicU64::new(0);
 static LAST_KEY: AtomicU16 = AtomicU16::new(u16::MAX);
 static LAST_KEY_PRESSED: AtomicBool = AtomicBool::new(false);
 static LAST_KEY_AT_US: AtomicU64 = AtomicU64::new(0);
+static INJECTED_RAW_BUTTONS: Mutex<VecDeque<(u32, bool, Instant)>> = Mutex::new(VecDeque::new());
+const RAW_BUTTON_ECHO_LIFETIME: Duration = Duration::from_millis(250);
 static SOURCE_MARKER: OnceLock<u64> = OnceLock::new();
 
 pub(crate) fn source_marker() -> u64 {
@@ -50,6 +53,29 @@ pub(crate) fn should_suppress_button(button: u8, pressed: bool) -> bool {
 
     LAST_BUTTON.load(Ordering::Relaxed) == button
         && LAST_BUTTON_PRESSED.load(Ordering::Relaxed) == pressed
+}
+
+pub(crate) fn note_injected_raw_button(detail: u32, pressed: bool) {
+    let mut echoes = INJECTED_RAW_BUTTONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    echoes.retain(|(_, _, at)| at.elapsed() <= RAW_BUTTON_ECHO_LIFETIME);
+    echoes.push_back((detail, pressed, Instant::now()));
+}
+
+pub(crate) fn take_injected_raw_button(detail: u32, pressed: bool) -> bool {
+    let mut echoes = INJECTED_RAW_BUTTONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    echoes.retain(|(_, _, at)| at.elapsed() <= RAW_BUTTON_ECHO_LIFETIME);
+    let Some(index) = echoes
+        .iter()
+        .position(|(echo, echo_pressed, _)| *echo == detail && *echo_pressed == pressed)
+    else {
+        return false;
+    };
+    echoes.remove(index);
+    true
 }
 
 pub(crate) fn note_injected_key(keycode: u32, pressed: bool) {
@@ -96,6 +122,17 @@ mod tests {
     fn prime_clock() {
         let _ = now_us();
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    #[test]
+    #[serial]
+    fn each_injected_wheel_step_hides_exactly_one_echo() {
+        note_injected_raw_button(4, true);
+        note_injected_raw_button(4, false);
+        assert!(take_injected_raw_button(4, true));
+        assert!(!take_injected_raw_button(4, true));
+        assert!(!take_injected_raw_button(5, false));
+        assert!(take_injected_raw_button(4, false));
     }
 
     #[test]

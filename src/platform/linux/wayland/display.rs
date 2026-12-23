@@ -164,8 +164,10 @@ impl DisplayManager for WaylandDisplayManager {
 #[cfg(feature = "linux-wayland")]
 mod wlr {
     use anyhow::{Context, Result};
+    use std::collections::HashMap;
     use wayland_client::{
-        Connection, Dispatch, QueueHandle, globals::registry_queue_init, protocol::wl_registry,
+        Connection, Dispatch, Proxy, QueueHandle, backend::ObjectId,
+        globals::registry_queue_init, protocol::wl_registry,
     };
     use wayland_protocols_wlr::output_management::v1::client::{
         zwlr_output_head_v1::{self, ZwlrOutputHeadV1},
@@ -181,16 +183,15 @@ mod wlr {
         name: String,
         x: i32,
         y: i32,
-        // Physical pixel dimensions from the current mode.
-        width: i32,
-        height: i32,
+        current_mode: Option<ObjectId>,
         scale: f64,
         enabled: bool,
     }
 
     impl HeadData {
-        fn to_bounds(&self) -> Option<DisplayBounds> {
-            if !self.enabled || self.width <= 0 || self.height <= 0 {
+        fn to_bounds(&self, mode_sizes: &HashMap<ObjectId, (i32, i32)>) -> Option<DisplayBounds> {
+            let (mode_width, mode_height) = *mode_sizes.get(self.current_mode.as_ref()?)?;
+            if !self.enabled || mode_width <= 0 || mode_height <= 0 {
                 return None;
             }
             let scale = if self.scale > 0.0 {
@@ -198,8 +199,8 @@ mod wlr {
             } else {
                 1.0
             };
-            let width = ((self.width as f64 / scale).round() as u32).max(1);
-            let height = ((self.height as f64 / scale).round() as u32).max(1);
+            let width = ((mode_width as f64 / scale).round() as u32).max(1);
+            let height = ((mode_height as f64 / scale).round() as u32).max(1);
             Some(DisplayBounds {
                 x: self.x,
                 y: self.y,
@@ -210,9 +211,9 @@ mod wlr {
     }
 
     struct WlrState {
-        heads: Vec<HeadData>,
-        // Pending head being assembled (receives events before done).
-        pending_head: Option<HeadData>,
+        heads: Vec<(ObjectId, HeadData)>,
+        // Physical pixel size of every advertised mode.
+        mode_sizes: HashMap<ObjectId, (i32, i32)>,
         done: bool,
     }
 
@@ -220,7 +221,7 @@ mod wlr {
         fn new() -> Self {
             Self {
                 heads: Vec::new(),
-                pending_head: None,
+                mode_sizes: HashMap::new(),
                 done: false,
             }
         }
@@ -254,10 +255,7 @@ mod wlr {
         ) {
             match event {
                 zwlr_output_manager_v1::Event::Head { head } => {
-                    // Initialise a new pending head; events arrive on the head object.
-                    state.pending_head = Some(HeadData::default());
-                    // Ignore the proxy — head events arrive via ZwlrOutputHeadV1 dispatch.
-                    let _ = head;
+                    state.heads.push((head.id(), HeadData::default()));
                 }
                 zwlr_output_manager_v1::Event::Done { serial: _ } => {
                     state.done = true;
@@ -266,6 +264,10 @@ mod wlr {
                 _ => {}
             }
         }
+
+        wayland_client::event_created_child!(WlrState, ZwlrOutputManagerV1, [
+            zwlr_output_manager_v1::EVT_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+        ]);
     }
 
     // ---- Dispatch for ZwlrOutputHeadV1 -------------------------------------
@@ -273,15 +275,15 @@ mod wlr {
     impl Dispatch<ZwlrOutputHeadV1, ()> for WlrState {
         fn event(
             state: &mut Self,
-            _proxy: &ZwlrOutputHeadV1,
+            proxy: &ZwlrOutputHeadV1,
             event: zwlr_output_head_v1::Event,
             _data: &(),
             _conn: &Connection,
             _qh: &QueueHandle<Self>,
         ) {
-            let head = match state.pending_head.as_mut() {
-                Some(h) => h,
-                None => return,
+            let head_id = proxy.id();
+            let Some((_, head)) = state.heads.iter_mut().find(|(id, _)| *id == head_id) else {
+                return;
             };
 
             match event {
@@ -298,19 +300,19 @@ mod wlr {
                 zwlr_output_head_v1::Event::Scale { scale } => {
                     head.scale = scale;
                 }
-                zwlr_output_head_v1::Event::CurrentMode { mode: _ } => {
-                    // Current mode events reference ZwlrOutputModeV1; we collect
-                    // the size from ZwlrOutputModeV1::Event::Size in mode dispatch.
+                zwlr_output_head_v1::Event::CurrentMode { mode } => {
+                    head.current_mode = Some(mode.id());
                 }
                 zwlr_output_head_v1::Event::Finished => {
-                    // Head removed; commit whatever we have.
-                    if let Some(h) = state.pending_head.take() {
-                        state.heads.push(h);
-                    }
+                    state.heads.retain(|(id, _)| *id != head_id);
                 }
                 _ => {}
             }
         }
+
+        wayland_client::event_created_child!(WlrState, ZwlrOutputHeadV1, [
+            zwlr_output_head_v1::EVT_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+        ]);
     }
 
     // ---- Dispatch for ZwlrOutputModeV1 -------------------------------------
@@ -318,20 +320,14 @@ mod wlr {
     impl Dispatch<ZwlrOutputModeV1, ()> for WlrState {
         fn event(
             state: &mut Self,
-            _proxy: &ZwlrOutputModeV1,
+            proxy: &ZwlrOutputModeV1,
             event: zwlr_output_mode_v1::Event,
             _data: &(),
             _conn: &Connection,
             _qh: &QueueHandle<Self>,
         ) {
-            let head = match state.pending_head.as_mut() {
-                Some(h) => h,
-                None => return,
-            };
             if let zwlr_output_mode_v1::Event::Size { width, height } = event {
-                // Update current physical pixel dimensions.
-                head.width = width;
-                head.height = height;
+                state.mode_sizes.insert(proxy.id(), (width, height));
             }
         }
     }
@@ -362,13 +358,12 @@ mod wlr {
                 .context("wlr second roundtrip failed")?;
         }
 
-        // Commit any head that never received Finished (normal for active heads).
-        if let Some(h) = state.pending_head.take() {
-            state.heads.push(h);
-        }
-
         let bounds: Vec<DisplayBounds> =
-            state.heads.iter().filter_map(HeadData::to_bounds).collect();
+            state
+                .heads
+                .iter()
+                .filter_map(|(_, head)| head.to_bounds(&state.mode_sizes))
+                .collect();
 
         if bounds.is_empty() {
             anyhow::bail!("wlr-output-management returned no enabled outputs");

@@ -25,6 +25,7 @@ use tracing::{info, warn};
 use crate::platform::PeerEdge;
 
 mod backend;
+pub(crate) mod bounded_command;
 mod detect;
 mod error;
 #[cfg(test)]

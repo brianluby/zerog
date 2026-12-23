@@ -31,13 +31,13 @@ fn connection_registration_and_disconnect_update_state() {
 
     registry.register_connected("alpha-id", "alpha", peer_addr, 0);
 
-    let runtime = registry.peer_listing();
+    let runtime = registry.peer_listing(0);
     assert_eq!(runtime.len(), 1);
     assert_eq!(runtime[0].connection_status, ConnectionStatus::Connected);
 
     registry.mark_disconnected("alpha-id", "alpha", peer_addr, 0);
 
-    let runtime = registry.peer_listing();
+    let runtime = registry.peer_listing(0);
     assert_eq!(runtime[0].connection_status, ConnectionStatus::Disconnected);
 }
 
@@ -48,7 +48,7 @@ fn inbound_registration_is_connected_without_a_packet_handshake() {
 
     registry.register_connected("inbound-id", "inbound", peer_addr, 100);
 
-    let runtime = registry.peer_listing();
+    let runtime = registry.peer_listing(0);
     assert_eq!(runtime.len(), 1);
     assert_eq!(runtime[0].peer_id, "inbound-id");
     assert_eq!(runtime[0].connection_status, ConnectionStatus::Connected);
@@ -70,7 +70,7 @@ fn peer_id_mapping_survives_address_change() {
     assert!(registry.has_peer(second_addr));
     assert_eq!(registry.peer_last_recv_us(second_addr), 1_500);
 
-    let runtime = registry.peer_listing();
+    let runtime = registry.peer_listing(0);
     assert_eq!(runtime.len(), 1);
     assert_eq!(runtime[0].addr, second_addr.to_string());
     assert_eq!(
@@ -88,7 +88,7 @@ fn timeout_changes_reachability_only_not_session() {
     registry.mark_reachable_at(peer_addr);
     registry.mark_timed_out_at(peer_addr);
 
-    let runtime = registry.peer_listing();
+    let runtime = registry.peer_listing(0);
     assert_eq!(runtime.len(), 1);
     assert_eq!(runtime[0].connection_status, ConnectionStatus::Connected);
     assert_eq!(

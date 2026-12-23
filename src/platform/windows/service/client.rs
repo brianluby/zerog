@@ -1,11 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::platform::EventInjection;
+use crate::platform::shared::pressed_keys::PressedKeys;
 
 use super::protocol::{Envelope, InputOp, PROTOCOL_VERSION};
 
@@ -27,6 +28,8 @@ pub struct ServiceBackedInjection {
     marker: u64,
     /// Mouse buttons a peer is holding (bitmask), however each press was sent.
     held_buttons: AtomicU8,
+    held_keys: PressedKeys,
+    release_pending: AtomicBool,
     #[cfg(target_os = "windows")]
     secure_probe: std::sync::Mutex<SecureProbe>,
     #[cfg(target_os = "windows")]
@@ -45,6 +48,8 @@ impl ServiceBackedInjection {
             fallback,
             marker,
             held_buttons: AtomicU8::new(0),
+            held_keys: PressedKeys::default(),
+            release_pending: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             secure_probe: std::sync::Mutex::new(SecureProbe {
                 checked_at: None,
@@ -66,7 +71,22 @@ impl ServiceBackedInjection {
         }
     }
 
+    fn release_held_input(&self) {
+        let held = self.held_buttons.load(Ordering::Relaxed);
+        let mut all_released = true;
+        for button in (0..8).filter(|button| held & (1 << button) != 0) {
+            all_released &= self.inject_mouse_button(button, false).is_ok();
+        }
+        for keycode in self.held_keys.held() {
+            all_released &= self.inject_key_release(keycode).is_ok();
+        }
+        self.release_pending.store(!all_released, Ordering::Relaxed);
+    }
+
     fn route(&self, op: InputOp, fallback: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.release_pending.swap(false, Ordering::Relaxed) {
+            self.release_held_input();
+        }
         #[cfg(target_os = "windows")]
         {
             if self.use_privileged_service() {
@@ -174,13 +194,17 @@ impl EventInjection for ServiceBackedInjection {
     fn inject_key_press(&self, keycode: u32) -> Result<()> {
         self.route(InputOp::KeyPress { keycode }, || {
             self.fallback.inject_key_press(keycode)
-        })
+        })?;
+        self.held_keys.press(keycode);
+        Ok(())
     }
 
     fn inject_key_release(&self, keycode: u32) -> Result<()> {
         self.route(InputOp::KeyRelease { keycode }, || {
             self.fallback.inject_key_release(keycode)
-        })
+        })?;
+        self.held_keys.release(keycode);
+        Ok(())
     }
 
     fn caps_lock_active(&self) -> Option<bool> {
@@ -216,10 +240,7 @@ impl EventInjection for ServiceBackedInjection {
     fn release_all_keys(&self) -> Result<()> {
         // A button may have been pressed on the other side of an admin prompt
         // appearing or closing, so release it wherever input goes now.
-        let held = self.held_buttons.load(Ordering::Relaxed);
-        for button in (0..8).filter(|button| held & (1 << button) != 0) {
-            let _ = self.inject_mouse_button(button, false);
-        }
+        self.release_held_input();
         let _ = self.route(InputOp::ReleaseAll, || Ok(()));
         self.fallback.release_all_keys()
     }
@@ -478,7 +499,7 @@ pub fn restart_elevated() -> Result<()> {
 #[cfg(target_os = "windows")]
 fn run_elevated(arg: &str) -> Result<()> {
     use std::mem::size_of;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -510,7 +531,10 @@ fn run_elevated(arg: &str) -> Result<()> {
     }
 
     unsafe {
-        WaitForSingleObject(info.hProcess, 30_000);
+        if WaitForSingleObject(info.hProcess, 30_000) == WAIT_TIMEOUT {
+            CloseHandle(info.hProcess);
+            bail!("the administrator task is still running; check the status again in a moment");
+        }
         let mut exit_code = 0u32;
         let got_exit = GetExitCodeProcess(info.hProcess, &mut exit_code);
         CloseHandle(info.hProcess);
@@ -580,7 +604,7 @@ fn stop_existing_service() {
 
 
 #[cfg(target_os = "windows")]
-fn is_in_secure_directory(path: &std::path::Path) -> bool {
+pub(super) fn is_in_secure_directory(path: &std::path::Path) -> bool {
     let canonical = match path.canonicalize() {
         Ok(p) => p,
         Err(_) => return false,
@@ -1036,8 +1060,9 @@ fn probe_service() -> bool {
         if handle == INVALID_HANDLE_VALUE {
             return false;
         }
+        let is_service = owned_by_service(handle);
         CloseHandle(handle);
-        true
+        is_service
     }
 }
 
@@ -1239,6 +1264,23 @@ mod tests {
                 ops.contains(&InputOp::MouseButton { button: 0, pressed: false }),
                 "button left held: {ops:?}"
             );
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_release_that_failed_is_retried_with_the_next_input() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            show_admin_prompt(&injection, &direct, false);
+            injection.inject_mouse_button(0, true).unwrap();
+            show_admin_prompt(&injection, &direct, true);
+            injection.release_all_keys().unwrap();
+            assert_eq!(*direct.buttons.lock().unwrap(), vec![(0, true)]);
+            show_admin_prompt(&injection, &direct, false);
+            injection.inject_mouse_move(1, 1).unwrap();
+            assert_eq!(*direct.buttons.lock().unwrap(), vec![(0, true), (0, false)]);
         });
     }
 

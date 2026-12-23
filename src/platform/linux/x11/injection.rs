@@ -14,6 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
+use crate::platform::shared::pressed_keys::PressedKeys;
 use crate::platform::{DisplayManager, EventInjection};
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::ConnectionExt as XfixesConnectionExt;
@@ -35,6 +36,7 @@ pub(crate) struct X11EventInjection {
     hide_conn: Mutex<Option<(RustConnection, u32)>>,
     /// Tracks currently pressed modifier keys (bitmask).
     modifier_state: AtomicU16,
+    pressed_keys: PressedKeys,
     /// Tracks currently pressed mouse buttons (bitmask).
     pressed_buttons: AtomicU8,
 }
@@ -45,6 +47,7 @@ impl X11EventInjection {
             cursor_hidden: AtomicBool::new(false),
             hide_conn: Mutex::new(None),
             modifier_state: AtomicU16::new(0),
+            pressed_keys: PressedKeys::default(),
             pressed_buttons: AtomicU8::new(0),
         }
     }
@@ -97,6 +100,7 @@ impl EventInjection for X11EventInjection {
     fn inject_mouse_button(&self, button: u8, pressed: bool) -> Result<()> {
         let detail = logical_to_x11_button(button)?;
         marker::note_injected_button(button, pressed);
+        note_raw_echo(detail, pressed);
 
         if button < 8 {
             let mask = 1u8 << button;
@@ -145,7 +149,9 @@ impl EventInjection for X11EventInjection {
             let wheel_button = if delta_y > 0 { 4 } else { 5 };
             let steps = (delta_y.abs() / 120).max(1);
             for _ in 0..steps {
+                note_raw_echo(wheel_button, true);
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, wheel_button, 0, root, 0, 0, 0)?;
+                note_raw_echo(wheel_button, false);
                 conn.xtest_fake_input(BUTTON_RELEASE_EVENT, wheel_button, 0, root, 0, 0, 0)?;
             }
         }
@@ -153,7 +159,9 @@ impl EventInjection for X11EventInjection {
             let wheel_button = if delta_x > 0 { 7 } else { 6 };
             let steps = (delta_x.abs() / 120).max(1);
             for _ in 0..steps {
+                note_raw_echo(wheel_button, true);
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, wheel_button, 0, root, 0, 0, 0)?;
+                note_raw_echo(wheel_button, false);
                 conn.xtest_fake_input(BUTTON_RELEASE_EVENT, wheel_button, 0, root, 0, 0, 0)?;
             }
         }
@@ -180,6 +188,8 @@ impl EventInjection for X11EventInjection {
 
         if let Some(bit) = modifier_hid_to_bit(keycode) {
             self.modifier_state.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.pressed_keys.press(keycode);
         }
 
         Ok(())
@@ -204,6 +214,8 @@ impl EventInjection for X11EventInjection {
 
         if let Some(bit) = modifier_hid_to_bit(keycode) {
             self.modifier_state.fetch_and(!bit, Ordering::Relaxed);
+        } else {
+            self.pressed_keys.release(keycode);
         }
 
         Ok(())
@@ -297,6 +309,10 @@ impl EventInjection for X11EventInjection {
     }
 
     fn release_all_keys(&self) -> Result<()> {
+        for keycode in self.pressed_keys.held() {
+            let _ = self.inject_key_release(keycode);
+        }
+
         let current = self.modifier_state.load(Ordering::Relaxed);
 
         let (conn, screen_num) = x11rb::connect(None)
@@ -323,6 +339,8 @@ impl EventInjection for X11EventInjection {
         for button in 0..8 {
             if (pressed_buttons & (1 << button)) != 0 {
                 if let Ok(detail) = logical_to_x11_button(button) {
+                    marker::note_injected_button(button, false);
+                    note_raw_echo(detail, false);
                     let _ = conn.xtest_fake_input(BUTTON_RELEASE_EVENT, detail, 0, root, 0, 0, 0);
                 }
             }
@@ -338,6 +356,12 @@ impl Drop for X11EventInjection {
     fn drop(&mut self) {
         let _ = self.release_all_keys();
         let _ = self.set_cursor_hidden(false);
+    }
+}
+
+fn note_raw_echo(x11_button: u8, pressed: bool) {
+    if x11_button >= super::capture::FIRST_RAW_BUTTON {
+        marker::note_injected_raw_button(u32::from(x11_button), pressed);
     }
 }
 

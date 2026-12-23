@@ -33,6 +33,8 @@ enum CaptureBackend {
 /// Wayland event capture implementation.
 pub(crate) struct WaylandEventCapture {
     backend: CaptureBackend,
+    #[cfg(feature = "linux-wayland")]
+    xwayland_fallback: Option<X11EventCapture>,
 }
 
 impl WaylandEventCapture {
@@ -59,6 +61,9 @@ impl WaylandEventCapture {
                     tracing::info!("Using native libei capture");
                     return Self {
                         backend: CaptureBackend::NativeLibei(capture),
+                        xwayland_fallback: probe.xwayland_fallback_available.then(|| {
+                            X11EventCapture::with_capture_policy(Arc::clone(&capture_policy))
+                        }),
                     };
                 }
                 Err(e) => {
@@ -74,15 +79,44 @@ impl WaylandEventCapture {
                 backend: CaptureBackend::XWayland(X11EventCapture::with_capture_policy(
                     Arc::clone(&capture_policy),
                 )),
+                #[cfg(feature = "linux-wayland")]
+                xwayland_fallback: None,
             };
         }
 
         Self {
             backend: CaptureBackend::Unavailable,
+            #[cfg(feature = "linux-wayland")]
+            xwayland_fallback: None,
+        }
+    }
+
+    #[cfg(feature = "linux-wayland")]
+    fn active_fallback(&self) -> Option<&X11EventCapture> {
+        self.xwayland_fallback
+            .as_ref()
+            .filter(|fallback| fallback.is_installed())
+    }
+
+    #[cfg(feature = "linux-wayland")]
+    fn install_native_or_fallback(&self, native: &libei_capture::LibeiCapture) -> Result<()> {
+        let Err(error) = native.install_tap() else {
+            return Ok(());
+        };
+        match &self.xwayland_fallback {
+            Some(fallback) if !super::portal::is_cancelled(&error) => {
+                tracing::warn!("Native libei capture failed: {error:#}; using XWayland fallback");
+                fallback.install_tap()
+            }
+            _ => Err(error),
         }
     }
 
     pub(crate) fn take_event_receiver(&self) -> Option<mpsc::Receiver<CapturedInputEvent>> {
+        #[cfg(feature = "linux-wayland")]
+        if let Some(fallback) = self.active_fallback() {
+            return fallback.take_event_receiver();
+        }
         match &self.backend {
             #[cfg(feature = "linux-wayland")]
             CaptureBackend::NativeLibei(inner) => inner.take_event_receiver(),
@@ -159,7 +193,7 @@ impl EventCapture for WaylandEventCapture {
     fn install_tap(&self) -> Result<()> {
         match &self.backend {
             #[cfg(feature = "linux-wayland")]
-            CaptureBackend::NativeLibei(inner) => inner.install_tap(),
+            CaptureBackend::NativeLibei(inner) => self.install_native_or_fallback(inner),
             CaptureBackend::XWayland(inner) => inner.install_tap(),
             CaptureBackend::Unavailable => bail!(
                 "Wayland capture is unavailable: portal+libei capture path is not active and XWayland fallback is unavailable. {}",
@@ -169,6 +203,10 @@ impl EventCapture for WaylandEventCapture {
     }
 
     fn uninstall_tap(&self) -> Result<()> {
+        #[cfg(feature = "linux-wayland")]
+        if let Some(fallback) = self.active_fallback() {
+            return fallback.uninstall_tap();
+        }
         match &self.backend {
             #[cfg(feature = "linux-wayland")]
             CaptureBackend::NativeLibei(inner) => inner.uninstall_tap(),
@@ -178,6 +216,10 @@ impl EventCapture for WaylandEventCapture {
     }
 
     fn is_installed(&self) -> bool {
+        #[cfg(feature = "linux-wayland")]
+        if self.active_fallback().is_some() {
+            return true;
+        }
         match &self.backend {
             #[cfg(feature = "linux-wayland")]
             CaptureBackend::NativeLibei(inner) => inner.is_installed(),

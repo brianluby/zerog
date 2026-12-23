@@ -67,10 +67,10 @@ async fn run_kwin_effects_worker(mut rx: UnboundedReceiver<KWinCommand>) {
                 if unloaded_by_us {
                     let load_res: Result<bool, _> =
                         proxy.call("loadEffect", &("shakecursor",)).await;
-                    if load_res.is_ok() {
+                    if let Ok(true) = load_res {
                         debug!("KWin shakecursor effect reloaded for local control");
+                        unloaded_by_us = false;
                     }
-                    unloaded_by_us = false;
                 }
             }
             KWinCommand::Shutdown => {

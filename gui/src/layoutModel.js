@@ -68,13 +68,22 @@ function getPlacementPosition(placement) {
   };
 }
 
+function lastPlacementPerPeer(placements) {
+  const lastByPeer = new Map(
+    placements.map((placement) => [normalizePeerId(placement?.peer_id), placement]),
+  );
+  return placements.filter(
+    (placement) => lastByPeer.get(normalizePeerId(placement?.peer_id)) === placement,
+  );
+}
+
 // Placements that touch the local display are re-snapped onto it. Placements
 // that only touch another placed display (the far end of a row of three, as
 // rebased from another machine's layout) keep their position, as do
 // placements for peers this machine does not know. Anything else floats free
 // and is snapped back onto the local display.
 function normalizePlacements(placements, peers, anchorRect) {
-  const entries = placements
+  const entries = lastPlacementPerPeer(placements)
     .map((placement) => {
       const peerId = normalizePeerId(placement?.peer_id);
       if (!peerId) {
@@ -111,6 +120,7 @@ function normalizePlacements(placements, peers, anchorRect) {
 
   return entries.map((entry) => {
     const keep = !entry.peer || (reached.has(entry) && !touchesLocal.has(entry));
+    const floating = Boolean(entry.peer) && !reached.has(entry);
     const position = keep
       ? entry.position
       : normalizeConnectedPlacement(
@@ -121,6 +131,7 @@ function normalizePlacements(placements, peers, anchorRect) {
         );
     return {
       source: entry.placement,
+      floating,
       normalized: {
         peer_id: entry.peerId,
         peer_label: String(entry.placement?.peer_label ?? "").trim(),
@@ -273,8 +284,12 @@ export function buildShownDisplays(config, peers, status = null) {
   const placementMap = new Map();
   const placements = Array.isArray(config?.placements) ? config.placements : [];
 
-  normalizePlacements(placements, peers, anchorRect).forEach(({ normalized }) => {
+  const floatingPeerIds = new Set();
+  normalizePlacements(placements, peers, anchorRect).forEach(({ normalized, floating }) => {
     placementMap.set(normalized.peer_id, normalized);
+    if (floating) {
+      floatingPeerIds.add(normalized.peer_id);
+    }
   });
 
   // Shown displays a fallback spot must avoid: persisted ones up front, then
@@ -303,6 +318,9 @@ export function buildShownDisplays(config, peers, status = null) {
       occupied,
       localPeer,
     );
+    if (floatingPeerIds.has(peerId)) {
+      repairedPeerIds.add(peerId);
+    }
     if (position.x !== existing.x || position.y !== existing.y) {
       placementMap.set(peerId, { ...existing, x: position.x, y: position.y });
       repairedPeerIds.add(peerId);
@@ -374,7 +392,7 @@ export function updateConfigPlacement(config, peer, x, y, peers) {
     anchorRect,
   );
   const placements = Array.isArray(config.placements)
-    ? config.placements.map((placement) => ({ ...placement }))
+    ? lastPlacementPerPeer(config.placements).map((placement) => ({ ...placement }))
     : [];
   const nextPlacement = {
     peer_id: peerId,

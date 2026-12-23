@@ -44,6 +44,8 @@ const state = {
   peerRevision: 0,
   config: null,
   configDirty: false,
+  layoutDirty: false,
+  configSaveFailed: false,
   configRevision: 0,
   configSaveQueue: null,
   pendingRemoteConfig: null,
@@ -147,6 +149,9 @@ let fileTransferListenerRegistered = false;
 let fileDropListenerRegistered = false;
 let currentPairingPeerId = null;
 let currentPairingCanRespond = true;
+let queuedPairingRequests = [];
+let nextPairingTimerId = null;
+const NEXT_PAIRING_DELAY_MS = 500;
 let appInitialized = false;
 const eventUnlisteners = new Map();
 let layoutController = null;
@@ -391,6 +396,7 @@ async function onPeerRowAction(peerId, action) {
         match.connected = false;
         match.connection_status = "disconnected";
       }
+      dropQueuedPairing(normalized);
       if (
         action === "cancel" &&
         currentPairingPeerId &&
@@ -586,6 +592,9 @@ function renderKeyboardStrip(config) {
   const isMac = isHostMac();
   const keys = modifierKeys(isMac);
 
+  const focusedKeyId = ui.keyboardStripContainer.contains(document.activeElement)
+    ? document.activeElement.dataset.keyId
+    : null;
   ui.keyboardStripContainer.innerHTML = "";
 
   keys.forEach((key) => {
@@ -627,6 +636,9 @@ function renderKeyboardStrip(config) {
     });
 
     ui.keyboardStripContainer.appendChild(btn);
+    if (key.id === focusedKeyId) {
+      btn.focus();
+    }
   });
 }
 
@@ -638,7 +650,8 @@ function cycleModifierKeycap(keyId) {
   }
   const options = key.options;
   if (!state.config) {
-    state.config = {};
+    retryConfigLoad();
+    return;
   }
   const currentVal = getActiveModifierValue(keyId, state.config);
   const currentIndex = options.indexOf(currentVal);
@@ -681,10 +694,21 @@ function cycleModifierKeycap(keyId) {
 function renderConfig(config, { renderLayout = true } = {}) {
   state.config = config;
   state.configDirty = false;
+  state.layoutDirty = false;
   state.pendingRemoteConfig = null;
   const legacyMessages = getLegacyIssueMessages(config);
   setConfigStatus(legacyMessages.join(" | "));
 
+  renderConfigControls(config);
+
+  if (renderLayout && isStatusTabActive()) {
+    layoutController?.renderLayoutDiagram();
+  }
+
+  renderPeerListView(state.peers);
+}
+
+function renderConfigControls(config) {
   renderKeyboardStrip(config);
 
   if (ui.shareClipboard) {
@@ -706,12 +730,19 @@ function renderConfig(config, { renderLayout = true } = {}) {
   if (ui.autoAcceptFiles) {
     ui.autoAcceptFiles.checked = isAutoAcceptFilesEnabled();
   }
+}
 
-  if (renderLayout && isStatusTabActive()) {
-    layoutController?.renderLayoutDiagram();
+function retryConfigLoad() {
+  setConfigStatus("Settings are still loading. Try again in a moment.");
+  loadConfigSnapshot().catch((error) => {
+    showErrorBanner(unwrapErrorMessage(error));
+  });
+}
+
+function clearTransientErrorBanner() {
+  if (!state.configSaveFailed) {
+    clearErrorBanner();
   }
-
-  renderPeerListView(state.peers);
 }
 
 function setConfigStatus(message) {
@@ -775,7 +806,7 @@ async function setupPeerEventListener() {
 
       state.peerRevision += 1;
       renderPeerListView(peers);
-      clearErrorBanner();
+      clearTransientErrorBanner();
       if (isStatusTabActive() && !state.layoutDrag) {
         layoutController?.renderLayoutDiagram();
       }
@@ -792,6 +823,26 @@ function markConfigDirty() {
   state.configDirty = true;
 }
 
+function markLayoutDirty() {
+  state.layoutDirty = true;
+  markConfigDirty();
+}
+
+function mergeRemoteLayout(config) {
+  const samePlacements =
+    JSON.stringify(state.config?.placements ?? []) ===
+    JSON.stringify(config.placements ?? []);
+  if (samePlacements) {
+    return;
+  }
+  state.config = { ...state.config, placements: config.placements ?? [] };
+  markConfigDirty();
+  requestConfigSave();
+  if (isStatusTabActive()) {
+    layoutController?.renderLayoutDiagram();
+  }
+}
+
 async function setupStatusEventListener() {
   if (statusEventListenerRegistered || typeof listenEvent !== "function") {
     return;
@@ -805,7 +856,7 @@ async function setupStatusEventListener() {
       }
 
       renderStatus(status);
-      clearErrorBanner();
+      clearTransientErrorBanner();
     });
     eventUnlisteners.set("status-updated", unlisten);
     statusEventListenerRegistered = true;
@@ -838,6 +889,10 @@ async function setupConfigSyncListener() {
         state.layoutDrag ||
         state.configSaveQueue?.isBusy()
       ) {
+        if (state.config && !state.layoutDrag && !state.layoutDirty) {
+          mergeRemoteLayout(config);
+          return;
+        }
         state.pendingRemoteConfig = config;
         setConfigStatus("Remote layout update waiting for local changes.");
         return;
@@ -879,6 +934,7 @@ async function setupPairingEventListener() {
 
     const unlistenRes = await listenEvent("pairing-resolved", (event) => {
       const payload = event?.payload;
+      dropQueuedPairing(payload?.peer_id);
       if (payload?.peer_id && payload.peer_id === currentPairingPeerId) {
         hidePairingDialog();
       }
@@ -890,7 +946,40 @@ async function setupPairingEventListener() {
   }
 }
 
-function showPairingRequest({ peerId, name, platform, code, canRespond }) {
+function dropQueuedPairing(peerId) {
+  queuedPairingRequests = queuedPairingRequests.filter(
+    (request) => normalizePeerId(request.peerId) !== normalizePeerId(peerId),
+  );
+}
+
+function showNextPairingAfterDelay() {
+  if (nextPairingTimerId !== null || !queuedPairingRequests.length) {
+    return;
+  }
+  nextPairingTimerId = window.setTimeout(() => {
+    nextPairingTimerId = null;
+    if (!currentPairingPeerId && queuedPairingRequests.length) {
+      showPairingRequest(queuedPairingRequests.shift());
+    }
+  }, NEXT_PAIRING_DELAY_MS);
+}
+
+function clearQueuedPairings() {
+  queuedPairingRequests = [];
+  window.clearTimeout(nextPairingTimerId);
+  nextPairingTimerId = null;
+}
+
+function showPairingRequest(request) {
+  const { peerId, name, platform, code, canRespond } = request;
+  dropQueuedPairing(peerId);
+  if (
+    nextPairingTimerId !== null ||
+    (currentPairingPeerId && currentPairingPeerId !== peerId)
+  ) {
+    queuedPairingRequests.push(request);
+    return;
+  }
   currentPairingPeerId = peerId;
   currentPairingCanRespond = canRespond !== false;
   const dialog = ui.pairingDialog ?? document.querySelector("#pairing-dialog");
@@ -955,6 +1044,7 @@ function showPairingRequest({ peerId, name, platform, code, canRespond }) {
 function hidePairingDialog() {
   currentPairingPeerId = null;
   currentPairingCanRespond = true;
+  showNextPairingAfterDelay();
   const dialog = ui.pairingDialog ?? document.querySelector("#pairing-dialog");
   if (!dialog) {
     return;
@@ -1330,6 +1420,56 @@ function dismissTransferToast(id) {
   }
 }
 
+function isProLicense(license) {
+  return license?.status === "active" && license.tier !== "free";
+}
+
+function forgetActiveTransfer(transferId) {
+  for (const [key, transfer] of state.activeTransfers) {
+    if (transfer.transfer_id === transferId) {
+      state.activeTransfers.delete(key);
+    }
+  }
+  dismissTransferToast(transferId);
+  updateTaskbarProgress(null);
+  layoutController?.renderLayoutDiagram();
+  renderTransfersPanel();
+}
+
+function failTransfersFromStoppedEngine() {
+  const interrupted = new Map(
+    [...state.activeTransfers.values()].map((transfer) => [transfer.transfer_id, transfer]),
+  );
+  interrupted.forEach((transfer, transferId) => {
+    state.completedTransfers.unshift({
+      ...transfer,
+      is_complete: true,
+      success: false,
+      error: "The engine was restarted during the transfer.",
+    });
+    forgetActiveTransfer(transferId);
+  });
+  state.completedTransfers = state.completedTransfers.slice(0, MAX_RECENT_TRANSFERS);
+  if (interrupted.size) {
+    renderTransfersPanel();
+  }
+}
+
+async function acceptFileTransfer(transferId) {
+  try {
+    await invokeCommand("accept_file_transfer", { transferId, savePath: null });
+  } catch (error) {
+    forgetActiveTransfer(transferId);
+    showErrorBanner(unwrapErrorMessage(error));
+  }
+}
+
+function dropPositionToClient(position) {
+  const reportsPhysicalPixels = !isHostMac() && !isHostLinux();
+  const scale = reportsPhysicalPixels ? window.devicePixelRatio || 1 : 1;
+  return { x: position.x / scale, y: position.y / scale };
+}
+
 let lastFileDropTime = 0;
 let lastFileDropKey = "";
 
@@ -1338,7 +1478,7 @@ async function handleFileDrop(paths, position) {
     return;
   }
 
-  if (!state.license || state.license.status !== "active") {
+  if (!isProLicense(state.license)) {
     showTransferToast({
       id: "file-transfer-unavailable",
       title: "File Transfer",
@@ -1358,16 +1498,13 @@ async function handleFileDrop(paths, position) {
 
   let targetPeerId = null;
   if (position && typeof position.x === "number" && typeof position.y === "number") {
-    const scaleFactor = window.devicePixelRatio || 1;
-    targetPeerId = findPeerAtPoint(position.x, position.y);
-    if (!targetPeerId && scaleFactor !== 1) {
-      targetPeerId = findPeerAtPoint(position.x / scaleFactor, position.y / scaleFactor);
-    }
+    const point = dropPositionToClient(position);
+    targetPeerId = findPeerAtPoint(point.x, point.y);
   }
 
   if (!targetPeerId) {
     const remotePeers = state.peers.filter((p) => {
-      return !p.is_local;
+      return !p.is_local && p.connected !== false;
     });
     if (remotePeers.length === 1) {
       targetPeerId = remotePeers[0].peer_id;
@@ -1388,6 +1525,15 @@ async function handleFileDrop(paths, position) {
     return p.peer_id === targetPeerId;
   });
   const peerName = targetPeer?.name ?? targetPeerId;
+  if (targetPeer?.connected === false) {
+    showTransferToast({
+      id: "drop-hint",
+      title: "File Transfer",
+      desc: `${peerName} is not connected.`,
+      autoDismissMs: 3500,
+    });
+    return;
+  }
   const count = paths.length;
   const label = count === 1 ? "1 file" : `${count} files`;
   const fileLabel = count === 1 ? paths[0].split(/[\\/]/).pop() : label;
@@ -1436,11 +1582,8 @@ async function setupFileDropListeners() {
   const onOver = (event) => {
     const pos = event?.payload?.position;
     if (pos && typeof pos.x === "number") {
-      const scaleFactor = window.devicePixelRatio || 1;
-      let peerId = findPeerAtPoint(pos.x, pos.y);
-      if (!peerId && scaleFactor !== 1) {
-        peerId = findPeerAtPoint(pos.x / scaleFactor, pos.y / scaleFactor);
-      }
+      const point = dropPositionToClient(pos);
+      const peerId = findPeerAtPoint(point.x, point.y);
       if (peerId !== state.fileDropTargetPeerId) {
         state.fileDropTargetPeerId = peerId;
         layoutController?.renderLayoutDiagram();
@@ -1517,6 +1660,14 @@ async function setupFileTransferListeners() {
       const sizeLabel = formatBytes(manifest.total_size ?? 0);
       const sender = manifest.sender_name ?? "Remote peer";
 
+      if (state.license && !isProLicense(state.license)) {
+        invokeCommand("reject_file_transfer", {
+          transferId: manifest.transfer_id,
+          reason: "The other device cannot receive files.",
+        }).catch(() => {});
+        return;
+      }
+
       if (isAutoAcceptFilesEnabled()) {
         state.activeTransfers.set(manifest.transfer_id, {
           transfer_id: manifest.transfer_id,
@@ -1539,13 +1690,6 @@ async function setupFileTransferListeners() {
         layoutController?.renderLayoutDiagram();
         renderTransfersPanel();
 
-        invokeCommand("accept_file_transfer", {
-          transferId: manifest.transfer_id,
-          savePath: null,
-        }).catch((err) => {
-          showErrorBanner(unwrapErrorMessage(err));
-        });
-
         showTransferToast({
           id: manifest.transfer_id,
           title: `Receiving ${fileLabel}`,
@@ -1553,6 +1697,7 @@ async function setupFileTransferListeners() {
           showProgress: true,
           percent: 0,
         });
+        void acceptFileTransfer(manifest.transfer_id);
       } else {
         showTransferToast({
           id: manifest.transfer_id,
@@ -1602,12 +1747,6 @@ async function setupFileTransferListeners() {
                 layoutController?.renderLayoutDiagram();
                 renderTransfersPanel();
 
-                invokeCommand("accept_file_transfer", {
-                  transferId: manifest.transfer_id,
-                  savePath: null,
-                }).catch((err) => {
-                  showErrorBanner(unwrapErrorMessage(err));
-                });
                 showTransferToast({
                   id: manifest.transfer_id,
                   title: `Receiving ${fileLabel}`,
@@ -1615,6 +1754,7 @@ async function setupFileTransferListeners() {
                   showProgress: true,
                   percent: 0,
                 });
+                void acceptFileTransfer(manifest.transfer_id);
               },
             },
           ],
@@ -1676,6 +1816,13 @@ async function setupFileTransferListeners() {
     const unlistenComplete = await listenEvent("file-transfer-complete", (event) => {
       const payload = event?.payload;
       if (!payload?.transfer_id) {
+        return;
+      }
+
+      const alreadyReported = state.completedTransfers.some(
+        (transfer) => transfer.transfer_id === payload.transfer_id,
+      );
+      if (alreadyReported) {
         return;
       }
 
@@ -1751,7 +1898,7 @@ function cleanupRuntimeEventListeners() {
     }
 
     try {
-      Promise.resolve(unlistenEvent()).catch((error) => {
+      Promise.resolve(unlisten()).catch((error) => {
         console.warn("[GUI] Failed to remove event listener", error);
       });
     } catch (error) {
@@ -1760,6 +1907,7 @@ function cleanupRuntimeEventListeners() {
   });
 
   eventUnlisteners.clear();
+  clearQueuedPairings();
   hidePairingDialog();
   configSyncListenerRegistered = false;
   peerEventListenerRegistered = false;
@@ -1942,6 +2090,19 @@ function renderLicenseSurface(license) {
     return;
   }
 
+  if (license.status === "active" && !isProLicense(license)) {
+    ui.licenseTierBadge.className = "license-badge license-badge--free";
+    ui.licenseTierBadge.textContent = "Personal Free";
+    ui.licenseStatusText.textContent = `Licensed to ${license.licensee || "user"}. File transfer & UAC control require Pro.`;
+    if (ui.btnActivateLicense) {
+      ui.btnActivateLicense.textContent = "Activate Pro";
+    }
+    if (ui.btnRemoveLicense) {
+      ui.btnRemoveLicense.hidden = false;
+    }
+    return;
+  }
+
   if (license.status === "active") {
     ui.licenseTierBadge.className = "license-badge license-badge--pro";
     ui.licenseTierBadge.textContent = "Pro Active";
@@ -2096,6 +2257,20 @@ async function setupUpdaterListeners() {
   }
 }
 
+function showAppVersion(version) {
+  if (version && ui.aboutAppVersion) {
+    ui.aboutAppVersion.textContent = `v${version}`;
+  }
+}
+
+async function loadAppVersion() {
+  try {
+    showAppVersion(await window.__TAURI__?.app?.getVersion?.());
+  } catch (error) {
+    console.warn("[GUI] Failed to read the app version", error);
+  }
+}
+
 async function checkForUpdates(manual = true) {
   const silent = !manual;
   if (state.updater.checking || state.updater.downloading) {
@@ -2115,6 +2290,7 @@ async function checkForUpdates(manual = true) {
     const res = await invokeTimed("check_for_updates");
     state.updater.updateInfo = res;
     state.updater.updateAvailable = Boolean(res?.available);
+    showAppVersion(res?.current_version);
 
     if (res?.available) {
       const v = res.version ?? "new version";
@@ -2146,9 +2322,6 @@ async function checkForUpdates(manual = true) {
       if (ui.updaterStatusText) {
         ui.updaterStatusText.textContent = "Up to date.";
       }
-      if (res?.current_version && ui.aboutAppVersion) {
-        ui.aboutAppVersion.textContent = `v${res.current_version}`;
-      }
       if (ui.btnInstallUpdate) {
         ui.btnInstallUpdate.hidden = true;
       }
@@ -2169,14 +2342,48 @@ async function checkForUpdates(manual = true) {
   } finally {
     state.updater.checking = false;
     if (ui.btnCheckUpdates) {
-      ui.btnCheckUpdates.disabled = false;
+      ui.btnCheckUpdates.disabled = state.updater.downloading;
       ui.btnCheckUpdates.textContent = "Check for Updates";
     }
   }
 }
 
+function showUpdateReady() {
+  const v = state.updater.updateInfo?.version ? ` v${state.updater.updateInfo.version}` : "";
+  if (ui.updaterStatusText) {
+    ui.updaterStatusText.textContent = `ZeroG${v} is ready. Restart to apply.`;
+  }
+  if (ui.btnInstallUpdate) {
+    ui.btnInstallUpdate.hidden = false;
+    ui.btnInstallUpdate.disabled = false;
+    ui.btnInstallUpdate.textContent = "Restart Now";
+  }
+  if (ui.btnCheckUpdates) {
+    ui.btnCheckUpdates.disabled = false;
+  }
+  if (ui.updaterProgressContainer) {
+    ui.updaterProgressContainer.hidden = true;
+  }
+  if (ui.settingsUpdateBadge) {
+    ui.settingsUpdateBadge.hidden = false;
+  }
+  if (ui.updateBanner && !state.updater.bannerDismissed) {
+    if (ui.updateBannerText) {
+      ui.updateBannerText.textContent = `ZeroG${v} is ready to apply.`;
+    }
+    if (ui.btnBannerUpdate) {
+      ui.btnBannerUpdate.textContent = "Restart Now";
+    }
+    ui.updateBanner.hidden = false;
+  }
+}
+
 async function handleInstallUpdate(options) {
   const restart = options?.restart ?? true;
+  if (state.updater.updateReady && !restart) {
+    showUpdateReady();
+    return;
+  }
   if (state.updater.updateReady) {
     if (ui.updaterStatusText) {
       ui.updaterStatusText.textContent = "Restarting ZeroG...";
@@ -2222,33 +2429,7 @@ async function handleInstallUpdate(options) {
     } else {
       state.updater.updateReady = true;
       state.updater.downloading = false;
-      const v = state.updater.updateInfo?.version ? ` v${state.updater.updateInfo.version}` : "";
-      if (ui.updaterStatusText) {
-        ui.updaterStatusText.textContent = `ZeroG${v} is ready. Restart to apply.`;
-      }
-      if (ui.btnInstallUpdate) {
-        ui.btnInstallUpdate.hidden = false;
-        ui.btnInstallUpdate.disabled = false;
-        ui.btnInstallUpdate.textContent = "Restart Now";
-      }
-      if (ui.btnCheckUpdates) {
-        ui.btnCheckUpdates.disabled = false;
-      }
-      if (ui.updaterProgressContainer) {
-        ui.updaterProgressContainer.hidden = true;
-      }
-      if (ui.settingsUpdateBadge) {
-        ui.settingsUpdateBadge.hidden = false;
-      }
-      if (ui.updateBanner && !state.updater.bannerDismissed) {
-        if (ui.updateBannerText) {
-          ui.updateBannerText.textContent = `ZeroG${v} is ready to apply.`;
-        }
-        if (ui.btnBannerUpdate) {
-          ui.btnBannerUpdate.textContent = "Restart Now";
-        }
-        ui.updateBanner.hidden = false;
-      }
+      showUpdateReady();
     }
   } catch (error) {
     state.updater.downloading = false;
@@ -2332,12 +2513,13 @@ async function restartEngineFromCard() {
     await loadPeersSnapshot();
     clearErrorBanner();
   } catch (error) {
+    await Promise.allSettled([loadStatusSnapshot(), loadPeersSnapshot()]);
     showErrorBanner(unwrapErrorMessage(error));
   } finally {
+    failTransfersFromStoppedEngine();
     state.meshActionInProgress = false;
     updateEngineRestartButton();
     ui.engineRestart?.blur();
-    document.activeElement?.blur();
   }
 }
 
@@ -2360,6 +2542,7 @@ function flushPendingConfigSave() {
 }
 
 function handleConfigSaved(nextConfig, request) {
+  state.configSaveFailed = false;
   if (request.revision !== state.configRevision) {
     return;
   }
@@ -2370,6 +2553,7 @@ function handleConfigSaved(nextConfig, request) {
 }
 
 function handleConfigSaveError(error) {
+  state.configSaveFailed = true;
   setConfigStatus("");
   showErrorBanner(unwrapErrorMessage(error));
 }
@@ -2527,7 +2711,9 @@ function bindActions() {
       "__mouseThingShareClipboardChangeHandler",
       (event) => {
         if (!state.config) {
-          state.config = {};
+          event.target.checked = !event.target.checked;
+          retryConfigLoad();
+          return;
         }
         state.config.share_clipboard = event.target.checked;
         markConfigDirty();
@@ -2543,7 +2729,9 @@ function bindActions() {
       "__mouseThingKeepMouseAliveChangeHandler",
       (event) => {
         if (!state.config) {
-          state.config = {};
+          event.target.checked = !event.target.checked;
+          retryConfigLoad();
+          return;
         }
         state.config.keep_mouse_alive = event.target.checked;
         markConfigDirty();
@@ -2559,7 +2747,10 @@ function bindActions() {
       "__mouseThingReleaseTapKeyChangeHandler",
       (event) => {
         if (!state.config) {
-          state.config = {};
+          event.target.value = "escape";
+          ui.releaseTapKeyMenu?.sync();
+          retryConfigLoad();
+          return;
         }
         state.config.release_tap_key = event.target.value;
         markConfigDirty();
@@ -2614,7 +2805,7 @@ function bindActions() {
 
       if (targetTab === "tab-config") {
         if (state.config) {
-          renderConfig(state.config, { renderLayout: false });
+          renderConfigControls(state.config);
         }
       }
 
@@ -2800,7 +2991,7 @@ async function handleDomContentLoaded() {
     isStatusTabActive,
     setConfigStatus,
     saveConfig: requestConfigSave,
-    markConfigEdited: markConfigDirty,
+    markConfigEdited: markLayoutDirty,
     onDragEnd: applyRemoteConfigIfGateOpen,
   });
   bindActions();
@@ -2812,6 +3003,7 @@ async function handleDomContentLoaded() {
   await setupPairingEventListener();
   await setupFileTransferListeners();
   await setupFileDropListeners();
+  void loadAppVersion();
   await loadInitialState();
   await setupUpdaterListeners();
   checkForUpdates(false).catch(() => {});

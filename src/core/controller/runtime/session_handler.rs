@@ -33,6 +33,7 @@ impl RunningController {
                     );
                 } else {
                     ctx.peers.set_idle(&peer_id);
+                    Self::remove_if_expired(ctx, &peer_id);
                 }
             }
             SessionEvent::SessionDisconnected { peer_id } => {
@@ -44,6 +45,7 @@ impl RunningController {
                     });
                 }
                 ctx.peers.set_idle(&peer_id);
+                Self::remove_if_expired(ctx, &peer_id);
             }
             SessionEvent::SessionUnpaired { peer_id } => {
                 let _ = ctx.session.unpair_peer(&peer_id);
@@ -54,6 +56,7 @@ impl RunningController {
                     });
                 }
                 ctx.peers.set_idle(&peer_id);
+                Self::remove_if_expired(ctx, &peer_id);
             }
             SessionEvent::InboundIdentified {
                 peer_id,
@@ -105,7 +108,12 @@ impl RunningController {
                     return;
                 }
 
-                let _ = ctx.session.promote(&peer_id, Arc::clone(&conn));
+                if let Err(error) = ctx.session.promote(&peer_id, Arc::clone(&conn)) {
+                    tracing::warn!(peer_id = %peer_id, error = %error, "failed to promote inbound connection");
+                    ctx.session
+                        .close_duplicate(conn, b"failed to promote inbound connection");
+                    return;
+                }
                 let edge = ctx.peers.configured_edge(&peer_id);
                 let peer_ref = PeerRefSnapshot {
                     peer_id: peer_id.clone(),

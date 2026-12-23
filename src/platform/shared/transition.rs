@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 
-use crate::platform::DisplayManager;
+use crate::platform::{DisplayBounds, DisplayManager};
 pub(crate) use super::runtime::cursor_runtime::HandoffContext;
 use super::topology::{DisplayTopology, clamp_to_display_union, recovery_point};
 
@@ -52,10 +52,10 @@ impl DisplayExtent {
         &self,
         display: &dyn DisplayManager,
         now_us: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<DisplayBounds>> {
         let previous = self.last_topology_refresh_us.load(Ordering::Relaxed);
         if previous != 0 && now_us.saturating_sub(previous) < DISPLAY_TOPOLOGY_REFRESH_US {
-            return Ok(());
+            return Ok(None);
         }
         self.last_topology_refresh_us
             .store(now_us, Ordering::Relaxed);
@@ -70,9 +70,10 @@ impl DisplayExtent {
                 "display topology changed"
             );
             *guard = discovered;
+            return Ok(Some(guard.virtual_bounds));
         }
 
-        Ok(())
+        Ok(None)
     }
 }
 

@@ -221,6 +221,13 @@ impl TrackedConnection {
         self.closed.load(Ordering::Relaxed) || self.conn.close_reason().is_some()
     }
 
+    pub(crate) fn closed_with_reason(&self, expected: &[u8]) -> bool {
+        matches!(
+            self.conn.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(close)) if close.reason == expected
+        )
+    }
+
     pub fn close(&self, reason: &[u8]) {
         if !self.closed.swap(true, Ordering::Relaxed) {
             self.conn.close(0u32.into(), reason);

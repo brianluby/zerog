@@ -68,8 +68,8 @@ describe("App lifecycle flushes pending layout edits", () => {
 
     const rect = document.querySelector('g[data-peer-id="peer-a"] rect');
     dispatchPointer(rect, "pointerdown", {
-      clientX: 400,
-      clientY: 0,
+      clientX: SNAP_RIGHT.x,
+      clientY: SNAP_RIGHT.y,
       pointerId: 1,
       button: 0,
     });

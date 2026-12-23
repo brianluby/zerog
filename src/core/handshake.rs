@@ -420,6 +420,8 @@ pub enum HelloError {
 
 /// Serialises a peer identity into the wire hello payload. Field order is the
 /// bincode contract (`HelloMessage` above) and must not change.
+pub(crate) const PROBE_LISTEN_PORT: u16 = 0;
+
 pub fn encode_hello(peer: &HandshakePeer) -> Result<Vec<u8>, HelloError> {
     let hello = HelloMessage {
         peer_id: peer.peer_id.clone(),
@@ -492,6 +494,9 @@ pub fn decode_hello(data: &[u8]) -> Result<HandshakePeer, HelloError> {
             )
         };
 
+    if !crate::core::peer_state::is_valid_remote_peer_id(&peer_id) {
+        return Err(HelloError::Malformed("hello carries an invalid peer id".to_string()));
+    }
     let mut peer = HandshakePeer::remote(
         peer_id,
         name,

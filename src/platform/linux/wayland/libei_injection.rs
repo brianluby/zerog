@@ -416,6 +416,8 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
     // Cursor position tracking for mouse-move (we emit absolute motion).
     let mut cursor_x: i32 = 0;
     let mut cursor_y: i32 = 0;
+    let mut cursor_known = false;
+    let mut held_keys: HashSet<u32> = HashSet::new();
 
     // Perform an initial drain of the event stream so we receive the seat/device
     // offers before we start processing commands.  We use a short timeout so we
@@ -503,15 +505,41 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
 
     // Command processing loop.
     loop {
-        // Receive the next injection command (blocking).
-        // Use a thread-spawned receive so we can also poll the event stream
-        // for ping/disconnect events from the compositor.
-        let cmd = match cmd_rx.recv_async().await {
-            Ok(cmd) => cmd,
-            Err(_) => {
-                tracing::debug!("libei injection: command channel closed, exiting");
-                break;
+        // Compositor events come first so pauses, resumes and disconnects are
+        // applied before the next command is sent.
+        let cmd = tokio::select! {
+            biased;
+            event = convert_stream.next() => {
+                let connected = match event {
+                    Some(Ok(event)) => apply_compositor_event(
+                        event,
+                        &context,
+                        &mut pointer_device,
+                        &mut keyboard_device,
+                        &mut emulation,
+                        &mut sequence,
+                    ),
+                    Some(Err(e)) => {
+                        tracing::warn!("libei injection: event stream error: {e:?}");
+                        false
+                    }
+                    None => {
+                        tracing::warn!("libei injection: EIS stream ended");
+                        false
+                    }
+                };
+                if !connected {
+                    break;
+                }
+                continue;
             }
+            cmd = cmd_rx.recv_async() => match cmd {
+                Ok(cmd) => cmd,
+                Err(_) => {
+                    tracing::debug!("libei injection: command channel closed, exiting");
+                    break;
+                }
+            },
         };
 
         match cmd {
@@ -525,6 +553,7 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                 let dy = (y - cursor_y) as f64;
                 cursor_x = x;
                 cursor_y = y;
+                cursor_known = true;
 
                 if let Some(dev) = &pointer_device
                     && let Some(serial) = frame_serial(&emulation, dev)
@@ -550,6 +579,10 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                 {
                     if let Some(p) = dev.interface::<ei::Pointer>() {
                         p.motion_relative(dx as f32, dy as f32);
+                    } else if cursor_known
+                        && let Some(pa) = dev.interface::<ei::PointerAbsolute>()
+                    {
+                        pa.motion_absolute(cursor_x as f32, cursor_y as f32);
                     }
                     dev.device().frame(serial, start_time.elapsed().as_micros() as u64);
                     if let Err(e) = context.flush() {
@@ -563,6 +596,7 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                 let dy = (y - cursor_y) as f64;
                 cursor_x = x;
                 cursor_y = y;
+                cursor_known = true;
 
                 if let Some(dev) = &pointer_device
                     && let Some(serial) = frame_serial(&emulation, dev)
@@ -627,6 +661,7 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                     {
                         if let Some(kbd) = dev.interface::<ei::Keyboard>() {
                             kbd.key(evdev, ei::keyboard::KeyState::Press);
+                            held_keys.insert(evdev);
                             dev.device()
                                 .frame(serial, start_time.elapsed().as_micros() as u64);
                             if let Err(e) = context.flush() {
@@ -648,6 +683,7 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                     {
                         if let Some(kbd) = dev.interface::<ei::Keyboard>() {
                             kbd.key(evdev, ei::keyboard::KeyState::Released);
+                            held_keys.remove(&evdev);
                             dev.device()
                                 .frame(serial, start_time.elapsed().as_micros() as u64);
                             if let Err(e) = context.flush() {
@@ -670,7 +706,11 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                         for hid in 0xE0u32..=0xE7u32 {
                             if let Some(evdev) = keycodes::hid_to_evdev(hid) {
                                 kbd.key(evdev, ei::keyboard::KeyState::Released);
+                                held_keys.remove(&evdev);
                             }
+                        }
+                        for evdev in held_keys.drain() {
+                            kbd.key(evdev, ei::keyboard::KeyState::Released);
                         }
                         dev.device().frame(serial, start_time.elapsed().as_micros() as u64);
                         if let Err(e) = context.flush() {
@@ -695,122 +735,88 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
                 }
             }
         }
-
-        // After processing a command, drain any pending compositor events
-        // (pings, disconnects, device changes) without blocking.
-        drain_pending_events(
-            &mut convert_stream,
-            &context,
-            &mut pointer_device,
-            &mut keyboard_device,
-            &mut emulation,
-            &mut sequence,
-        )
-        .await;
     }
 
     tracing::debug!("libei injection loop exited");
 }
 
-/// Drain any immediately available events from the EIS stream without blocking.
-///
-/// This handles compositor pings and disconnection notices that arrive between
-/// injection commands.
-async fn drain_pending_events(
-    stream: &mut reis::tokio::EiConvertEventStream,
+/// Applies one compositor event; returns `false` once the connection is gone.
+fn apply_compositor_event(
+    ei_event: reis::event::EiEvent,
     context: &reis::ei::Context,
     pointer_device: &mut Option<reis::event::Device>,
     keyboard_device: &mut Option<reis::event::Device>,
     emulation: &mut HashMap<reis::event::Device, DeviceEmulation>,
     sequence: &mut u32,
-) {
-    use futures::stream::StreamExt;
+) -> bool {
     use reis::event::{DeviceCapability, EiEvent};
 
-    loop {
-        let maybe_event = tokio::select! {
-            ev = stream.next() => ev,
-            _ = tokio::time::sleep(std::time::Duration::ZERO) => break,
-        };
-
-        let Some(ev_result) = maybe_event else {
-            break;
-        };
-
-        let ei_event = match ev_result {
-            Ok(ev) => ev,
-            Err(e) => {
-                tracing::warn!("libei injection: event stream error: {e:?}");
-                break;
-            }
-        };
-
-        if apply_emulation_event(&ei_event, emulation, sequence, context) {
-            continue;
-        }
-
-        match ei_event {
-            EiEvent::DeviceAdded(device_event) => {
-                let dev = &device_event.device;
-                let has_pointer = dev.interface::<reis::ei::Pointer>().is_some()
-                    || dev.interface::<reis::ei::PointerAbsolute>().is_some();
-                let has_keyboard = dev.interface::<reis::ei::Keyboard>().is_some();
-                if has_pointer && pointer_device.is_none() {
-                    *pointer_device = Some(dev.clone());
-                }
-                if has_keyboard && keyboard_device.is_none() {
-                    *keyboard_device = Some(dev.clone());
-                }
-            }
-            EiEvent::DeviceRemoved(dev_event) => {
-                tracing::debug!(
-                    "libei injection: device removed: {:?}",
-                    dev_event.device.name()
-                );
-                emulation.remove(&dev_event.device);
-                // Clear the cached device handles if they refer to the removed device.
-                if pointer_device
-                    .as_ref()
-                    .map(|d| d == &dev_event.device)
-                    .unwrap_or(false)
-                {
-                    *pointer_device = None;
-                }
-                if keyboard_device
-                    .as_ref()
-                    .map(|d| d == &dev_event.device)
-                    .unwrap_or(false)
-                {
-                    *keyboard_device = None;
-                }
-            }
-            EiEvent::Disconnected(disconnected) => {
-                tracing::warn!(
-                    "libei injection: compositor disconnected (reason={:?}, explanation={})",
-                    disconnected.reason,
-                    disconnected.explanation
-                );
-                break;
-            }
-            EiEvent::SeatAdded(seat_event) => {
-                tracing::debug!(
-                    "libei injection: seat added (late): {:?}",
-                    seat_event.seat.name()
-                );
-                seat_event.seat.bind_capabilities(&[
-                    DeviceCapability::Pointer,
-                    DeviceCapability::PointerAbsolute,
-                    DeviceCapability::Keyboard,
-                    DeviceCapability::Scroll,
-                    DeviceCapability::Button,
-                ]);
-                if let Err(e) = context.flush() {
-                    tracing::warn!("libei injection: flush after late bind_capabilities: {e}");
-                }
-            }
-            _ => {}
-        }
+    if apply_emulation_event(&ei_event, emulation, sequence, context) {
+        return true;
     }
+
+    match ei_event {
+        EiEvent::DeviceAdded(device_event) => {
+            let dev = &device_event.device;
+            let has_pointer = dev.interface::<reis::ei::Pointer>().is_some()
+                || dev.interface::<reis::ei::PointerAbsolute>().is_some();
+            let has_keyboard = dev.interface::<reis::ei::Keyboard>().is_some();
+            if has_pointer && pointer_device.is_none() {
+                *pointer_device = Some(dev.clone());
+            }
+            if has_keyboard && keyboard_device.is_none() {
+                *keyboard_device = Some(dev.clone());
+            }
+        }
+        EiEvent::DeviceRemoved(dev_event) => {
+            tracing::debug!(
+                "libei injection: device removed: {:?}",
+                dev_event.device.name()
+            );
+            emulation.remove(&dev_event.device);
+            // Clear the cached device handles if they refer to the removed device.
+            if pointer_device
+                .as_ref()
+                .map(|d| d == &dev_event.device)
+                .unwrap_or(false)
+            {
+                *pointer_device = None;
+            }
+            if keyboard_device
+                .as_ref()
+                .map(|d| d == &dev_event.device)
+                .unwrap_or(false)
+            {
+                *keyboard_device = None;
+            }
+        }
+        EiEvent::Disconnected(disconnected) => {
+            tracing::warn!(
+                "libei injection: compositor disconnected (reason={:?}, explanation={})",
+                disconnected.reason,
+                disconnected.explanation
+            );
+            return false;
+        }
+        EiEvent::SeatAdded(seat_event) => {
+            tracing::debug!(
+                "libei injection: seat added (late): {:?}",
+                seat_event.seat.name()
+            );
+            seat_event.seat.bind_capabilities(&[
+                DeviceCapability::Pointer,
+                DeviceCapability::PointerAbsolute,
+                DeviceCapability::Keyboard,
+                DeviceCapability::Scroll,
+                DeviceCapability::Button,
+            ]);
+            if let Err(e) = context.flush() {
+                tracing::warn!("libei injection: flush after late bind_capabilities: {e}");
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 #[cfg(test)]
@@ -870,6 +876,26 @@ mod tests {
         assert!(portal.ic_active());
         assert!(matches!(cmd_rx.recv().unwrap(), InjectionCommand::ReleaseAllKeys));
         assert!(matches!(cmd_rx.recv().unwrap(), InjectionCommand::Shutdown));
+    }
+
+    #[test]
+    fn injection_stops_accepting_input_when_the_compositor_disconnects() {
+        let server = spawn(move |session| {
+            let _seat = session.advertise_seat();
+            session.wait_for_bind();
+        });
+        let fd: OwnedFd = server.connect().into();
+        let (cmd_tx, cmd_rx) = flume::bounded(256);
+        let loop_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test tokio runtime");
+            runtime.block_on(injection_loop(fd, cmd_rx));
+        });
+        server.join();
+        loop_thread.join().expect("injection loop thread panicked");
+        assert!(cmd_tx.send(InjectionCommand::ReleaseAllKeys).is_err());
     }
 
     #[test]
@@ -1064,6 +1090,21 @@ mod tests {
         assert!(
             frame_serials.iter().all(|serial| *serial == 2),
             "frames used a stale serial: {frame_serials:?}"
+        );
+
+        cmd_tx
+            .send(InjectionCommand::KeyPress { keycode: 0x04 })
+            .expect("send held key press");
+        cmd_tx
+            .send(InjectionCommand::ReleaseAllKeys)
+            .expect("send release all");
+        let release_requests = collect_requests(&requests_rx, 3);
+        assert!(
+            release_requests.contains(&RecordedRequest::Key {
+                key: 30,
+                pressed: false,
+            }),
+            "release all left a regular key held: {release_requests:?}"
         );
 
         cmd_tx

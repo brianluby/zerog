@@ -15,6 +15,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 use tracing::warn;
 
+const DIAL_CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl RunningController {
     pub(super) fn handle_controller_event(
         ctx: &mut RuntimeContext<'_>,
@@ -62,6 +64,7 @@ impl RunningController {
                         "deferring to inbound connection from smaller peer_id"
                     );
                     ctx.peers.set_idle(&peer_id);
+                    Self::remove_if_expired(ctx, &peer_id);
                     return;
                 }
 
@@ -117,6 +120,10 @@ impl RunningController {
                     return;
                 }
 
+                if Self::remove_if_expired(ctx, &peer_id) {
+                    return;
+                }
+
                 if !ctx.peers.is_discovered(&peer_id) || !auto_connect {
                     ctx.peers.set_idle(&peer_id);
                     return;
@@ -139,6 +146,20 @@ impl RunningController {
         }
     }
 
+    pub(super) fn remove_if_expired(ctx: &mut RuntimeContext<'_>, peer_id: &str) -> bool {
+        let removed = ctx.peers.drop_if_expired(peer_id);
+        if removed {
+            let _ = ctx.updates.send(PeerUpdate::Removed(peer_id.to_string()));
+        }
+        removed
+    }
+
+    async fn dial_cancelled(peers: &PeerStore, peer_id: &str, attempt: u64) {
+        while peers.dial_state(peer_id) == (DialState::Connecting { attempt }) {
+            tokio::time::sleep(DIAL_CANCEL_POLL).await;
+        }
+    }
+
     pub(super) fn spawn_connection(
         ctx: &mut RuntimeContext<'_>,
         peer: DiscoveredPeer,
@@ -154,7 +175,14 @@ impl RunningController {
         let controller_tx = ctx.controller_tx.clone();
 
         ctx.background_tasks.spawn(async move {
-            match connector.connect(peer.clone(), is_auto_connect).await {
+            let dialed = tokio::select! {
+                biased;
+                dialed = connector.connect(peer.clone(), is_auto_connect) => dialed,
+                _ = Self::dial_cancelled(&peers, &peer.peer_id, attempt) => {
+                    return ControllerTaskEvent::None;
+                }
+            };
+            match dialed {
                 Ok(connected) => {
                     if peer.peer_id != connected.peer.peer_id {
                         if peers.dial_state(&peer.peer_id) != (DialState::Connecting { attempt }) {
@@ -165,6 +193,7 @@ impl RunningController {
                             return ControllerTaskEvent::None;
                         }
                         peers.set_idle(&peer.peer_id);
+                        let _ = updates.send(PeerUpdate::Removed(peer.peer_id.clone()));
                         attempt = peers.set_connecting(&connected.peer.peer_id);
                     }
 
@@ -234,6 +263,12 @@ impl RunningController {
                     }
 
                     let connected_id = connected_peer.peer_id.clone();
+                    if !is_auto_connect
+                        && config_store.snapshot().is_peer_paused(&connected_id)
+                        && let Ok(updated) = config_store.resume_peer(&connected_id)
+                    {
+                        let _ = updates.send(PeerUpdate::ConfigChanged(updated));
+                    }
                     if let Err(error) =
                         engine.promote(&connected_peer.peer_id, connection.clone())
                     {

@@ -39,7 +39,7 @@ impl LogPreset {
                 "warn,zerog=info,zerog::platform::shared=debug,zerog::core::discovery=debug,zerog::core::services::discovery=debug"
             }
             Self::Trace => {
-                "warn,zerog=info,zerog::platform::shared=debug,zerog::platform::shared::runtime_threads=trace,zerog::platform::shared::transition=trace,zerog::core::discovery=trace,zerog::core::services::discovery=trace"
+                "warn,zerog=info,zerog::platform::shared=debug,zerog::platform::shared::runtime=trace,zerog::platform::shared::transition=trace,zerog::core::discovery=trace,zerog::core::services::discovery=trace"
             }
         }
     }
@@ -217,7 +217,7 @@ fn default_domain(target: &str) -> &'static str {
     if target.contains("entrypoints") {
         return "runtime.connection";
     }
-    if target.contains("runtime_threads") || target.contains("transition") {
+    if target.contains("shared::runtime") || target.contains("transition") {
         return "runtime.transition";
     }
     if target.contains("quic") {

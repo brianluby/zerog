@@ -167,6 +167,11 @@ async fn handle_inbound_connection(
     });
 
     match handshake_result {
+        Ok(request)
+            if request.listen_port == Some(crate::core::handshake::PROBE_LISTEN_PORT) =>
+        {
+            debug!(addr = %conn.addr(), "answered subnet probe");
+        }
         Ok(request) => {
             let Some(certificate) = request.certificate.clone() else {
                 warn!(
@@ -398,12 +403,7 @@ impl InputLoopState {
         process_control_messages(ctx).await;
 
         let now_us = ctx.network.mono_us();
-        if let Err(error) = ctx
-            .extent
-            .refresh_topology_if_due(&*ctx.display, now_us)
-        {
-            debug!(error = %error, "failed to refresh display topology");
-        }
+        crate::platform::shared::runtime::refresh_topology(ctx, now_us);
         check_peer_timeouts(ctx, &mut self.motion.smoother, now_us);
 
         let injection = &*ctx.injection;
@@ -494,7 +494,7 @@ fn tick_smoother(
     injection: &dyn crate::platform::EventInjection,
     smoother: &mut MovementSmoother,
 ) -> bool {
-    if !ctx.mode_phase.mode().owns_cursor() {
+    if smoother.active && ctx.mode_phase.receiving_session().is_none() {
         smoother.deactivate();
         return false;
     }
@@ -683,7 +683,23 @@ fn flush_due_input(ctx: &ThreadContext) {
     }
 }
 
+fn release_receiving_session(ctx: &ThreadContext) {
+    let Some((_, driver_addr, _)) = ctx.mode_phase.receiving_session() else {
+        return;
+    };
+    ctx.mode_phase.recover();
+    let _ = ctx.injection.release_all_keys();
+    ctx.injection.set_peer_driving(false);
+    if let Err(error) = ctx
+        .network
+        .send_to(driver_addr, vec![Event::ReleaseControl])
+    {
+        debug!(error = %error, peer = %driver_addr, "failed to tell the driving peer its session ended");
+    }
+}
+
 pub(crate) fn perform_emergency_unlock(ctx: &ThreadContext) {
+    release_receiving_session(ctx);
     if ctx.mode_phase.mode() == TransferMode::LocalControl && ctx.mode_phase.pending_handoff().is_none() {
         return;
     }
@@ -790,8 +806,9 @@ fn check_peer_timeouts(ctx: &ThreadContext, smoother: &mut MovementSmoother, now
                 .peer_id_for_addr(addr)
                 .or_else(|| ctx.network.peer_id_for_addr(addr));
             warn!(peer = %addr, "peer connection lost");
-            recover_from_peer_loss(ctx, peer_id.as_deref(), addr, "heartbeat_timeout");
-            smoother.deactivate();
+            if recover_from_peer_loss(ctx, peer_id.as_deref(), addr, "heartbeat_timeout") {
+                smoother.deactivate();
+            }
             if let Some(sync) = ctx.clipboard_sync.as_ref() {
                 sync.on_peer_disconnect();
             }

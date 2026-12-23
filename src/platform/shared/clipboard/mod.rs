@@ -116,6 +116,8 @@ pub(crate) struct ClipboardSyncState {
     pub(crate) retry: RetryTracking,
     pub(crate) stopped: bool,
     pub(crate) sharing_enabled: bool,
+    pub(crate) generation: u64,
+    pub(crate) applying_remote: bool,
 }
 
 // --- Providers already in the tree, adapted to the C3 seams ---
@@ -269,6 +271,8 @@ impl ClipboardSync {
                 retry: RetryTracking::default(),
                 stopped: false,
                 sharing_enabled,
+                generation: 0,
+                applying_remote: false,
             }),
             backend,
             sender,
@@ -316,9 +320,9 @@ impl ClipboardSync {
             self.lock().mode = SyncMode::Idle;
             return;
         }
-        {
+        let generation = {
             let mut state = self.lock();
-            if state.stopped {
+            if state.stopped || state.applying_remote {
                 return;
             }
             if !state.sharing_enabled {
@@ -331,7 +335,8 @@ impl ClipboardSync {
             if state.mode != SyncMode::Syncing {
                 return;
             }
-        }
+            state.generation
+        };
 
         let content = match self.backend.read_text() {
             Ok(Some(text)) => text,
@@ -347,6 +352,9 @@ impl ClipboardSync {
         {
             let mut state = self.lock();
             if state.stopped || !state.sharing_enabled || state.mode != SyncMode::Syncing {
+                return;
+            }
+            if state.generation != generation {
                 return;
             }
             if state.suppress_next {
@@ -380,6 +388,9 @@ impl ClipboardSync {
         let timestamp = {
             let mut state = self.lock();
             if state.stopped || !state.sharing_enabled || state.mode != SyncMode::Syncing {
+                return;
+            }
+            if state.generation != generation {
                 return;
             }
             let ts = std::cmp::max(now, state.clock_timestamp.saturating_add(1));
@@ -464,12 +475,16 @@ impl ClipboardSync {
             let previous = state.last_hash;
             state.last_hash = Some(message.content_hash);
             state.suppress_next = true;
+            state.generation += 1;
+            state.applying_remote = true;
             state.mode = SyncMode::Syncing;
             state.pending = None;
             previous
         };
 
-        if let Err(e) = self.backend.write_text(&message.content) {
+        let written = self.backend.write_text(&message.content);
+        self.lock().applying_remote = false;
+        if let Err(e) = written {
             tracing::error!("Failed to set clipboard: {:?}", e);
             let mut state = self.lock();
             state.suppress_next = false;
@@ -535,6 +550,7 @@ impl ClipboardSync {
     pub fn on_peer_disconnect(&self) {
         let mut state = self.lock();
         state.mode = SyncMode::Idle;
+        state.generation += 1;
         state.pending = None;
         state.last_hash = None;
         state.suppress_next = false;
@@ -736,6 +752,51 @@ mod tests {
             assert_eq!(compute_hash(text), test_hash(text));
         }
         assert_ne!(compute_hash("hello"), compute_hash("world"));
+    }
+
+    #[test]
+    fn a_poll_overtaken_by_a_remote_copy_is_not_sent() {
+        struct OvertakenBackend {
+            sync: Mutex<std::sync::Weak<ClipboardSync>>,
+            pending_remote: Mutex<Option<ClipboardTextMessage>>,
+        }
+        impl ClipboardBackend for OvertakenBackend {
+            fn read_text(&self) -> Result<Option<String>, ClipboardError> {
+                if let Some(message) = self.pending_remote.lock().unwrap().take()
+                    && let Some(sync) = self.sync.lock().unwrap().upgrade()
+                {
+                    sync.on_clipboard_text(message);
+                }
+                Ok(Some("old local text".to_string()))
+            }
+            fn write_text(&self, _text: &str) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+            fn clear(&self) -> Result<(), ClipboardError> {
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(OvertakenBackend {
+            sync: Mutex::new(std::sync::Weak::new()),
+            pending_remote: Mutex::new(Some(text_msg("new remote text", 1, 5000))),
+        });
+        let sender = MockSender::new(1);
+        let sync = ClipboardSync::new(
+            backend.clone() as Arc<dyn ClipboardBackend>,
+            sender.clone() as Arc<dyn ClipboardSender>,
+            Arc::new(ClipboardSequence::new()) as Arc<dyn SequenceSource>,
+            Arc::new(FixedTimestamp(AtomicU64::new(1000))) as Arc<dyn TimestampSource>,
+            Arc::new(RecordingTimer::default()) as Arc<dyn AckTimeoutTimer>,
+            PollTiming {
+                poll_interval: Duration::from_millis(100),
+                ack_timeout: Duration::from_secs(2),
+            },
+            true,
+        );
+        *backend.sync.lock().unwrap() = Arc::downgrade(&sync);
+        sync.poll_tick();
+        assert!(sender.texts.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -131,6 +131,7 @@ impl Controller {
         if let Some((runtime, connected_peer_ids)) = self.take_runtime() {
             self.peers.prepare_for_restart();
             runtime.stop(connected_peer_ids);
+            self.peers.prepare_for_restart();
         }
 
         self.start(port)
@@ -207,6 +208,9 @@ impl Controller {
             ));
         };
 
+        if let Some(peer_id) = self.peers.find_by_address(addr) {
+            self.config.resume_peer(&peer_id)?;
+        }
         runtime.connect_address(addr)
     }
 
@@ -334,14 +338,15 @@ impl Controller {
     pub fn save_config(&mut self, snapshot: ConfigSnapshot) -> CoreResult<()> {
         let edge_assignments = EdgeAssignments::from_config(&snapshot);
         self.peers.replace_configured_edges(&edge_assignments);
-        self.config.replace(snapshot.clone());
+        let layout_changed = self.config.snapshot().placements != snapshot.placements;
+        let snapshot = self.config.replace_user_settings(snapshot);
         self.config.persist()?;
 
         if let Some(runtime) = &self.runtime {
             runtime.reconcile_peer_edges(&edge_assignments)?;
             runtime.reconcile_layout(&snapshot)?;
 
-            if !snapshot.placements.is_empty() {
+            if layout_changed && !snapshot.placements.is_empty() {
                 runtime.send_layout_update(LayoutUpdateEvent {
                     version: 0,
                     editor_id: 0,

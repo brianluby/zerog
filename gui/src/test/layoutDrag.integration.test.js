@@ -254,8 +254,8 @@ describe("Layout drag and config updates", () => {
       const rect = peerGroup.querySelector("rect");
 
       dispatchPointer(rect, "pointerdown", {
-        clientX: 400,
-        clientY: 0,
+        clientX: SNAP_RIGHT.x,
+        clientY: SNAP_RIGHT.y,
         pointerId: 1,
         button: 0,
       });
@@ -304,8 +304,8 @@ describe("Layout drag and config updates", () => {
       const rect = peerGroup.querySelector("rect");
 
       dispatchPointer(rect, "pointerdown", {
-        clientX: -400,
-        clientY: 0,
+        clientX: SNAP_LEFT.x,
+        clientY: SNAP_LEFT.y,
         pointerId: 1,
         button: 0,
       });
@@ -351,8 +351,8 @@ describe("Layout drag and config updates", () => {
       const rect = peerGroup.querySelector("rect");
 
       dispatchPointer(rect, "pointerdown", {
-        clientX: 0,
-        clientY: -400,
+        clientX: SNAP_TOP.x,
+        clientY: SNAP_TOP.y,
         pointerId: 1,
         button: 0,
       });
@@ -398,8 +398,8 @@ describe("Layout drag and config updates", () => {
       const rect = peerGroup.querySelector("rect");
 
       dispatchPointer(rect, "pointerdown", {
-        clientX: 0,
-        clientY: 400,
+        clientX: SNAP_BOTTOM.x,
+        clientY: SNAP_BOTTOM.y,
         pointerId: 1,
         button: 0,
       });
@@ -1095,11 +1095,11 @@ describe("Layout drag and config updates", () => {
       );
 
       const svg = document.querySelector("#layout-svg");
-      const movePeer = (pointerId, y) => {
+      const movePeer = (pointerId, fromY, y) => {
         const rect = getPeerGroup("peer-a").querySelector("rect");
         dispatchPointer(rect, "pointerdown", {
           clientX: SNAP_RIGHT.x,
-          clientY: y,
+          clientY: fromY,
           pointerId,
           button: 0,
         });
@@ -1111,9 +1111,9 @@ describe("Layout drag and config updates", () => {
         dispatchPointer(svg, "pointerup", { pointerId });
       };
 
-      movePeer(1, 20);
+      movePeer(1, SNAP_RIGHT.y, 20);
       expect(saveCalls).toHaveLength(1);
-      movePeer(2, 70);
+      movePeer(2, 20, 70);
       expect(saveCalls).toHaveLength(1);
 
       resolveFirstSave(saveCalls[0]);
@@ -1164,6 +1164,95 @@ describe("Layout drag and config updates", () => {
       });
 
       expect(getPeerGroup("peer-a")).toBeNull();
+    });
+  });
+
+  describe("4.7 Interrupted edits", () => {
+    const placedPeer = () =>
+      defaultConfig({
+        placements: [
+          { peer_id: "peer-a", peer_label: "Alpha", x: SNAP_RIGHT.x, y: SNAP_RIGHT.y },
+        ],
+      });
+
+    it("ignores a second pointer while a drag is active", async () => {
+      await setupWithConfig(
+        [buildLocalPeer(), buildPeer({ peer_id: "peer-a", name: "Alpha" })],
+        placedPeer(),
+      );
+      const svg = document.querySelector("#layout-svg");
+      dispatchPointer(getPeerGroup("peer-a").querySelector("rect"), "pointerdown", {
+        clientX: SNAP_RIGHT.x,
+        clientY: SNAP_RIGHT.y,
+        pointerId: 1,
+        button: 0,
+      });
+      dispatchPointer(getPeerGroup("peer-a").querySelector("rect"), "pointerdown", {
+        clientX: SNAP_RIGHT.x,
+        clientY: SNAP_RIGHT.y,
+        pointerId: 2,
+        button: 0,
+      });
+      dispatchPointer(svg, "pointermove", { clientX: SNAP_RIGHT.x, clientY: 30, pointerId: 1 });
+      dispatchPointer(svg, "pointerup", { pointerId: 1 });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(savedConfig.placements[0].y).toBe(30);
+    });
+
+    it("keeps an unsaved setting when a remote layout arrives", async () => {
+      const saves = [];
+      let finishFirstSave;
+      await setupWithConfig(
+        [buildLocalPeer(), buildPeer({ peer_id: "peer-a", name: "Alpha" })],
+        placedPeer(),
+        {
+          save_config: ({ config }) => {
+            saves.push(config);
+            return saves.length === 1
+              ? new Promise((resolve) => {
+                  finishFirstSave = () => resolve(config);
+                })
+              : config;
+          },
+        },
+      );
+      const toggle = document.querySelector("#share-clipboard");
+      const wanted = !toggle.checked;
+      toggle.checked = wanted;
+      toggle.dispatchEvent(new Event("change"));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const remote = placedPeer();
+      remote.placements[0].x = SNAP_LEFT.x;
+      fireEvent("config-sync-received", { config: remote });
+      finishFirstSave();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(saves.at(-1).share_clipboard).toBe(wanted);
+      expect(saves.at(-1).placements[0].x).toBe(SNAP_LEFT.x);
+    });
+
+    it("does not save settings before the config has loaded", async () => {
+      registerDefaultCommands({
+        commands: {
+          get_config: () => Promise.reject({ code: "internal_error", message: "not ready" }),
+          save_config: ({ config }) => {
+            savedConfig = config;
+            return config;
+          },
+        },
+      });
+      vi.resetModules();
+      await import("../main.js");
+      stubSvgMethods();
+      await initApp();
+      const toggle = document.querySelector("#share-clipboard");
+      const before = toggle.checked;
+      toggle.checked = !before;
+      toggle.dispatchEvent(new Event("change"));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(savedConfig).toBeNull();
+      expect(toggle.checked).toBe(before);
     });
   });
 });

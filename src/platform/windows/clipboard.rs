@@ -11,7 +11,7 @@ use windows_sys::Win32::System::DataExchange::{
     RegisterClipboardFormatA, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -97,7 +97,10 @@ impl ClipboardManager for WindowsClipboardManager {
             }
 
             let wide_ptr: *const u16 = ptr as *const u16;
-            let len = (0..).take_while(|&i| *wide_ptr.add(i) != 0).count();
+            let capacity = GlobalSize(handle) / std::mem::size_of::<u16>();
+            let len = (0..capacity)
+                .take_while(|&i| *wide_ptr.add(i) != 0)
+                .count();
             let slice = std::slice::from_raw_parts(wide_ptr, len);
             let result = Ok(Some(String::from_utf16_lossy(slice)));
 

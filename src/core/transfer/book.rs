@@ -35,6 +35,7 @@ pub struct OutgoingSend {
 pub struct IncomingWrite {
     pub manifest: Manifest,
     pub target_dir: PathBuf,
+    pub written_paths: Vec<PathBuf>,
     pub file_index: usize,
     pub handle: Option<File>,
     pub bytes_received: u64,
@@ -166,8 +167,13 @@ impl TransferBook {
                 last_emit: self.clock.now() - Duration::from_secs(1),
             },
         );
-        self.link
-            .broadcast(Event::FileOffer { manifest: manifest.clone() })?;
+        if let Err(error) = self
+            .link
+            .broadcast(Event::FileOffer { manifest: manifest.clone() })
+        {
+            self.cancel_entry(&manifest.transfer_id);
+            return Err(error);
+        }
         Ok(manifest)
     }
 
@@ -212,6 +218,7 @@ impl TransferBook {
             IncomingWrite {
                 manifest,
                 target_dir,
+                written_paths: Vec::new(),
                 file_index: 0,
                 handle: None,
                 bytes_received: 0,
@@ -304,6 +311,14 @@ impl TransferBook {
         let mut tasks = self.send_tasks.lock().unwrap_or_else(|e| e.into_inner());
         for task in tasks.drain(..) {
             task.abort();
+        }
+        drop(tasks);
+        let aborted = abort_for_peer(&mut self.lock_tables(), None);
+        for (transfer_id, _) in aborted {
+            self.emit(TransferEvent::Complete(Completion::failed(
+                &transfer_id,
+                "transfer stopped: the engine was stopped or restarted",
+            )));
         }
     }
 
@@ -418,10 +433,12 @@ impl TransferBook {
     }
 
     pub(crate) fn emit_failure(&self, transfer_id: &str, error: String) {
-        self.emit(TransferEvent::Complete(Completion::failed(
-            transfer_id,
-            error,
-        )));
+        if self.cancel_entry(transfer_id) {
+            self.emit(TransferEvent::Complete(Completion::failed(
+                transfer_id,
+                error,
+            )));
+        }
     }
 
     fn cancel_entry(&self, transfer_id: &str) -> bool {
@@ -455,6 +472,9 @@ fn build_offer(
     for path in paths {
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("failed to read metadata for {}", path.display()))?;
+        if !metadata.is_file() {
+            bail!("{} is not a file; folders cannot be sent", path.display());
+        }
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -497,13 +517,17 @@ fn read_next_chunk(
     let file = outgoing.handle.as_mut().expect("file handle initialized above");
     let file_meta = &outgoing.manifest.files[outgoing.file_index];
     file.seek(SeekFrom::Start(outgoing.offset))?;
-    let mut buffer = vec![0u8; chunk_size];
+    let remaining = file_meta.size.saturating_sub(outgoing.offset);
+    let mut buffer = vec![0u8; remaining.min(chunk_size as u64) as usize];
     let bytes_read = file.read(&mut buffer)?;
+    if bytes_read == 0 && remaining > 0 {
+        bail!("{} became shorter while it was being sent", file_meta.name);
+    }
     buffer.truncate(bytes_read);
     let offset = outgoing.offset;
     outgoing.offset += bytes_read as u64;
     outgoing.bytes_sent += bytes_read as u64;
-    let is_last = outgoing.offset >= file_meta.size || bytes_read == 0;
+    let is_last = outgoing.offset >= file_meta.size;
     let payload = Chunk {
         transfer_id: transfer_id.to_string(),
         file_id: file_meta.id.clone(),
@@ -544,12 +568,37 @@ fn safe_name(name: &str, fallback: String) -> String {
         .unwrap_or(fallback)
 }
 
+fn create_unique_file(target_dir: &Path, name: &str) -> AnyResult<(PathBuf, File)> {
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let extension = Path::new(name)
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    let mut path = target_dir.join(name);
+    let mut copy_number = 2;
+    loop {
+        match OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(_) if path.exists() => {
+                path = target_dir.join(format!("{stem} ({copy_number}){extension}"));
+                copy_number += 1;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to open destination file {}", path.display())
+                });
+            }
+        }
+    }
+}
+
 fn saved_path_for(incoming: &IncomingWrite) -> Option<PathBuf> {
-    if incoming.manifest.files.len() == 1 {
-        let name = safe_name(&incoming.manifest.files[0].name, "file_0".to_string());
-        Some(incoming.target_dir.join(name))
-    } else {
-        Some(incoming.target_dir.clone())
+    match incoming.written_paths.as_slice() {
+        [only] => Some(only.clone()),
+        _ => Some(incoming.target_dir.clone()),
     }
 }
 
@@ -590,13 +639,8 @@ fn write_chunk(
     }
     if incoming.handle.is_none() {
         let name = safe_name(&file_meta.name, format!("file_{}", incoming.file_index));
-        let dest_path = incoming.target_dir.join(name);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(chunk.offset == 0)
-            .open(&dest_path)
-            .with_context(|| format!("failed to open destination file {}", dest_path.display()))?;
+        let (path, file) = create_unique_file(&incoming.target_dir, &name)?;
+        incoming.written_paths.push(path);
         incoming.handle = Some(file);
     }
     let file = incoming.handle.as_mut().expect("file handle initialized above");
@@ -605,6 +649,9 @@ fn write_chunk(
     incoming.bytes_received += chunk.data.len() as u64;
     if chunk.is_last {
         file.flush()?;
+        if chunk.offset + chunk.data.len() as u64 != file_meta.size {
+            bail!("{} arrived with the wrong size", file_meta.name);
+        }
         incoming.handle = None;
         incoming.file_index += 1;
     }
@@ -641,16 +688,10 @@ fn abort_incoming(tables: &mut Tables, transfer_id: &str) -> Option<PathBuf> {
         return None;
     }
     incoming.handle = None;
-    let mut last_path = None;
-    for (idx, file_meta) in incoming.manifest.files.iter().enumerate() {
-        if idx <= incoming.file_index {
-            let name = safe_name(&file_meta.name, format!("file_{idx}"));
-            let partial_path = incoming.target_dir.join(name);
-            let _ = std::fs::remove_file(&partial_path);
-            last_path = Some(partial_path);
-        }
+    for path in &incoming.written_paths {
+        let _ = std::fs::remove_file(path);
     }
-    last_path
+    incoming.written_paths.pop()
 }
 
 fn abort_for_peer(tables: &mut Tables, peer_id: Option<&str>) -> Vec<(String, bool)> {
@@ -793,5 +834,147 @@ mod tests {
         let content = std::fs::read_to_string(dest_dir.join("source.txt")).unwrap();
         assert_eq!(content, "Hello ZeroG File Transfer!");
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    struct TransferFixture {
+        dir: PathBuf,
+    }
+
+    impl TransferFixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("zerog_book_test_{}", uuid::Uuid::new_v4()));
+            create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn source(&self, folder: &str, name: &str, content: &[u8]) -> PathBuf {
+            create_dir_all(self.dir.join(folder)).unwrap();
+            let path = self.dir.join(folder).join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+
+        fn dest(&self) -> PathBuf {
+            self.dir.join("dest")
+        }
+    }
+
+    impl Drop for TransferFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn all_chunks(sender: &TransferBook, transfer_id: &str) -> Vec<Chunk> {
+        let mut chunks = Vec::new();
+        while let Some((chunk, _, _)) =
+            read_next_chunk(&mut sender.lock_tables(), transfer_id, 8).unwrap()
+        {
+            chunks.push(chunk);
+        }
+        chunks
+    }
+
+    #[test]
+    fn same_named_files_are_kept_apart_and_existing_files_survive() {
+        let fixture = TransferFixture::new();
+        let sources = vec![
+            fixture.source("a", "report.pdf", b"first report"),
+            fixture.source("b", "report.pdf", b"second"),
+        ];
+        fixture.source("dest", "report.pdf", b"already here");
+        let sender = test_book();
+        let manifest = sender.start_as("sender", "Host", None, sources).unwrap();
+        let receiver = test_book();
+        receiver.on_offer(manifest.clone());
+        receiver.accept(&manifest.transfer_id, fixture.dest()).unwrap();
+        for chunk in all_chunks(&sender, &manifest.transfer_id) {
+            receiver.receive_chunk(chunk);
+        }
+        let read = |name: &str| std::fs::read(fixture.dest().join(name)).unwrap();
+        assert_eq!(read("report.pdf"), b"already here");
+        assert_eq!(read("report (2).pdf"), b"first report");
+        assert_eq!(read("report (3).pdf"), b"second");
+    }
+
+    #[test]
+    fn a_source_that_grows_sends_only_the_offered_bytes() {
+        let fixture = TransferFixture::new();
+        let source = fixture.source("a", "log.txt", b"0123456789");
+        let sender = test_book();
+        let manifest = sender
+            .start_as("sender", "Host", None, vec![source.clone()])
+            .unwrap();
+        std::fs::write(&source, b"0123456789 and more text").unwrap();
+        let sent: Vec<u8> = all_chunks(&sender, &manifest.transfer_id)
+            .into_iter()
+            .flat_map(|chunk| chunk.data)
+            .collect();
+        assert_eq!(sent, b"0123456789");
+    }
+
+    #[test]
+    fn a_source_that_shrinks_fails_the_send() {
+        let fixture = TransferFixture::new();
+        let source = fixture.source("a", "log.txt", b"0123456789");
+        let sender = test_book();
+        let manifest = sender
+            .start_as("sender", "Host", None, vec![source.clone()])
+            .unwrap();
+        std::fs::write(&source, b"").unwrap();
+        assert!(sender.next_chunk(&manifest.transfer_id).is_err());
+    }
+
+    #[test]
+    fn a_folder_is_refused_before_any_offer() {
+        let fixture = TransferFixture::new();
+        let sender = test_book();
+        assert!(
+            sender
+                .start_as("sender", "Host", None, vec![fixture.dir.clone()])
+                .is_err()
+        );
+        assert!(sender.lock_tables().outgoing.is_empty());
+    }
+
+    #[test]
+    fn stopping_fails_open_transfers_and_removes_the_partial_file() {
+        let fixture = TransferFixture::new();
+        let source = fixture.source("a", "movie.bin", b"0123456789abcdef");
+        let sender = test_book();
+        let manifest = sender.start_as("sender", "Host", None, vec![source]).unwrap();
+        let receiver = test_book();
+        let mut events = receiver.subscribe();
+        receiver.on_offer(manifest.clone());
+        receiver.accept(&manifest.transfer_id, fixture.dest()).unwrap();
+        receiver.receive_chunk(all_chunks(&sender, &manifest.transfer_id).remove(0));
+        assert!(fixture.dest().join("movie.bin").exists());
+
+        receiver.stop();
+
+        assert!(!fixture.dest().join("movie.bin").exists());
+        let mut failures = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, TransferEvent::Complete(ref done) if !done.success) {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 1);
+    }
+
+    #[test]
+    fn a_failed_send_is_reported_once() {
+        let fixture = TransferFixture::new();
+        let source = fixture.source("a", "data.bin", b"data");
+        let sender = test_book();
+        let mut events = sender.subscribe();
+        let manifest = sender
+            .start_as("sender", "Host", Some("peer".into()), vec![source])
+            .unwrap();
+        sender.emit_failure(&manifest.transfer_id, "read error".to_string());
+        sender.abort_peer(Some("peer".into()));
+        assert!(matches!(events.try_recv(), Ok(TransferEvent::Complete(_))));
+        assert!(events.try_recv().is_err());
     }
 }

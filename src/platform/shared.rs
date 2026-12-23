@@ -13,6 +13,7 @@ pub(crate) mod layout_state;
 pub(crate) mod loopback;
 pub(crate) mod metrics;
 pub(crate) mod network;
+pub(crate) mod pressed_keys;
 pub(crate) mod priority;
 pub(crate) mod quic;
 pub(crate) mod runtime;

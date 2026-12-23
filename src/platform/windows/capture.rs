@@ -67,6 +67,7 @@ static CALLBACK_STATE: OnceLock<Mutex<Option<CallbackState>>> = OnceLock::new();
 static RECENT_KEYBOARD_EVENTS: OnceLock<Mutex<VecDeque<RecordedKeyboardEvent>>> = OnceLock::new();
 
 static LOCALLY_HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
+static LOCALLY_HELD_KEYS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 const KEYBOARD_DEDUP_WINDOW: Duration = Duration::from_millis(25);
 
@@ -76,8 +77,15 @@ struct KeyboardEventSignature {
     pressed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardSource {
+    Hook,
+    RawInput,
+}
+
 struct RecordedKeyboardEvent {
     signature: KeyboardEventSignature,
+    source: KeyboardSource,
     captured_at: Instant,
 }
 
@@ -89,17 +97,22 @@ fn recent_keyboard_events() -> &'static Mutex<VecDeque<RecordedKeyboardEvent>> {
     RECENT_KEYBOARD_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-fn record_keyboard_event(signature: KeyboardEventSignature) -> bool {
+fn record_keyboard_event(source: KeyboardSource, signature: KeyboardEventSignature) -> bool {
     let now = Instant::now();
     let mut events = recent_keyboard_events()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     events.retain(|event| now.duration_since(event.captured_at) <= KEYBOARD_DEDUP_WINDOW);
-    if events.iter().any(|event| event.signature == signature) {
+    let same_event_from_other_source = events
+        .iter()
+        .position(|event| event.signature == signature && event.source != source);
+    if let Some(index) = same_event_from_other_source {
+        events.remove(index);
         return false;
     }
     events.push_back(RecordedKeyboardEvent {
         signature,
+        source,
         captured_at: now,
     });
     true
@@ -166,6 +179,9 @@ impl EventCapture for WindowsEventCapture {
             return Ok(());
         }
         LOCALLY_HELD_BUTTONS.store(0, Ordering::Relaxed);
+        for keys in &LOCALLY_HELD_KEYS {
+            keys.store(0, Ordering::Relaxed);
+        }
 
         recent_keyboard_events()
             .lock()
@@ -583,7 +599,9 @@ fn handle_raw_keyboard(keyboard: RAWKEYBOARD) {
         return;
     };
 
-    let should_send = keyboard_event_signature(&event).map_or(true, record_keyboard_event);
+    let should_send = keyboard_event_signature(&event).is_none_or(|signature| {
+        record_keyboard_event(KeyboardSource::RawInput, signature)
+    });
     if should_send {
         send_captured_event(event);
     }
@@ -761,7 +779,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 let should_send = event
                     .as_ref()
                     .and_then(keyboard_event_signature)
-                    .map_or(event.is_some(), record_keyboard_event);
+                    .map_or(event.is_some(), |signature| {
+                        record_keyboard_event(KeyboardSource::Hook, signature)
+                    });
 
                 if should_send {
                     if let Some(event) = event {
@@ -769,9 +789,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     }
                 }
 
+                let vk = hook.vkCode as u16;
+                let is_release = matches!(wparam as u32, WM_KEYUP | WM_SYSKEYUP);
+                let release_owed_locally = track_locally_held_key(
+                    &LOCALLY_HELD_KEYS,
+                    hook.vkCode,
+                    !is_release,
+                    deliver_locally,
+                );
                 if !deliver_locally {
-                    let vk = hook.vkCode as u16;
-                    let is_release = matches!(wparam as u32, WM_KEYUP | WM_SYSKEYUP);
                     if is_release
                         && (vk == VK_MENU
                             || vk == VK_LMENU
@@ -786,7 +812,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     // Lock keys keep toggling the local OS so the physical
                     // keyboard LEDs follow the machine the user is typing on.
                     // The key is still forwarded to the remote peer above.
-                    if !is_lock_key(vk) {
+                    if !is_lock_key(vk) && !release_owed_locally {
                         return 1;
                     }
                 }
@@ -909,6 +935,23 @@ fn should_deliver_mouse_event_locally(
     }
     let was_held = locally_held.fetch_and(!mask, Ordering::Relaxed) & mask != 0;
     policy_delivers || (!pressed && was_held)
+}
+
+fn track_locally_held_key(
+    held_keys: &[AtomicU32; 8],
+    virtual_key: u32,
+    pressed: bool,
+    delivered_locally: bool,
+) -> bool {
+    let word = &held_keys[(virtual_key as usize / 32) % held_keys.len()];
+    let mask = 1u32 << (virtual_key % 32);
+    if pressed {
+        if delivered_locally {
+            word.fetch_or(mask, Ordering::Relaxed);
+        }
+        return false;
+    }
+    word.fetch_and(!mask, Ordering::Relaxed) & mask != 0
 }
 
 fn message_to_event(message: u32, hook: &MSLLHOOKSTRUCT) -> Option<CapturedInputEvent> {
@@ -1214,14 +1257,14 @@ fn hiword(value: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        KeyboardEventSignature, is_lock_key, keyboard_message_to_event, raw_keyboard_event,
+        KeyboardEventSignature, KeyboardSource, is_lock_key, keyboard_message_to_event, raw_keyboard_event,
         raw_mouse_delta, recent_keyboard_events, record_keyboard_event, should_deliver_locally,
-        should_deliver_mouse_event_locally,
+        should_deliver_mouse_event_locally, track_locally_held_key,
         vk_to_media_hid, vk_to_modifier_hid, windows_scancode_to_hid,
     };
     use crate::platform::{CapturePolicy, CapturedInputEvent};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         VK_CAPITAL, VK_CONTROL, VK_MENU, VK_NUMLOCK, VK_SCROLL, VK_SHIFT,
     };
@@ -1270,8 +1313,30 @@ mod tests {
             pressed: true,
         };
 
-        assert!(record_keyboard_event(signature));
-        assert!(!record_keyboard_event(signature));
+        let release = KeyboardEventSignature {
+            pressed: false,
+            ..signature
+        };
+
+        assert!(record_keyboard_event(KeyboardSource::Hook, signature));
+        assert!(!record_keyboard_event(KeyboardSource::RawInput, signature));
+
+        assert!(record_keyboard_event(KeyboardSource::Hook, release));
+        assert!(record_keyboard_event(KeyboardSource::Hook, signature));
+        assert!(!record_keyboard_event(KeyboardSource::RawInput, release));
+        assert!(!record_keyboard_event(KeyboardSource::RawInput, signature));
+    }
+
+    #[test]
+    fn key_release_is_owed_locally_only_when_its_press_was_delivered_here() {
+        let held = [const { AtomicU32::new(0) }; 8];
+        let d_key = 0x44;
+        assert!(!track_locally_held_key(&held, d_key, true, true));
+        assert!(!track_locally_held_key(&held, d_key, true, false));
+        assert!(track_locally_held_key(&held, d_key, false, false));
+        assert!(!track_locally_held_key(&held, d_key, false, false));
+        assert!(!track_locally_held_key(&held, d_key, true, false));
+        assert!(!track_locally_held_key(&held, d_key, false, false));
     }
 
     #[test]

@@ -64,6 +64,23 @@ impl MovementSmoother {
         self.placement.place(packet_seq, total_dx, total_dy)
     }
 
+    pub(crate) fn buffer_early_motion(
+        &mut self,
+        sender_id: u64,
+        packet_seq: u32,
+        session_id: u64,
+        total_dx: i64,
+        total_dy: i64,
+    ) {
+        self.buffer.offer(PendingMotion {
+            sender_id,
+            session_id,
+            packet_seq,
+            total_dx,
+            total_dy,
+        });
+    }
+
     /// Called on each poll tick. Returns the position to inject, or None if
     /// no injection is needed this tick.
     pub(crate) fn tick(&self) -> Option<(f64, f64)> {
@@ -90,7 +107,6 @@ impl MovementSmoother {
         self.active = true;
         self.current = None;
         self.placement.reset();
-        self.buffer.reset();
     }
 
     /// Deactivate movement tracking when ReleaseControl is received.
@@ -177,6 +193,17 @@ mod tests {
         smoother.commit_injection((40.0, 0.0));
         assert_eq!(smoother.apply_remote_motion(7, 14, 20, 40, 0), None);
         assert_eq!(smoother.tick(), None);
+    }
+
+    #[test]
+    fn motion_that_overtakes_its_handoff_is_replayed() {
+        let mut smoother = MovementSmoother::new();
+        smoother.buffer_early_motion(7, 11, 20, 10, 5);
+        smoother.activate();
+        smoother.snap_to(100.0, 50.0);
+        smoother.start_motion(7, 10, 20);
+        smoother.commit_injection((100.0, 50.0));
+        assert_eq!(smoother.tick(), Some((110.0, 55.0)));
     }
 
     #[test]

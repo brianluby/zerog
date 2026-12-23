@@ -1,6 +1,6 @@
 //! macOS event-injection subsystem backed by CoreGraphics events.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
 };
@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::time::Instant;
 
+use crate::platform::shared::pressed_keys::PressedKeys;
 use crate::platform::{DisplayManager, EventInjection};
 
 use super::capture::{
@@ -26,6 +27,7 @@ pub(crate) struct MacosEventInjection {
     cursor_hidden: AtomicBool,
     pressed_buttons: AtomicU8,
     modifier_state: AtomicU16,
+    pressed_keys: PressedKeys,
     last_position: Mutex<Option<CGPoint>>,
     clicks: Mutex<ClickState>,
     source: CGEventSource,
@@ -57,6 +59,7 @@ impl MacosEventInjection {
             cursor_hidden: AtomicBool::new(false),
             pressed_buttons: AtomicU8::new(0),
             modifier_state: AtomicU16::new(0),
+            pressed_keys: PressedKeys::default(),
             last_position: Mutex::new(None),
             clicks: Mutex::new(ClickState::default()),
             source,
@@ -196,20 +199,20 @@ impl EventInjection for MacosEventInjection {
         let source = self.source.clone();
 
         if pressed != 0 {
-            let event_type = if pressed & 0x02 != 0 {
-                CGEventType::RightMouseDragged
-            } else {
-                CGEventType::LeftMouseDragged
-            };
-
-            let button = if pressed & 0x02 != 0 {
-                CGMouseButton::Right
-            } else {
-                CGMouseButton::Left
-            };
-
-            let event = CGEvent::new_mouse_event(source, event_type, point, button)
-                .map_err(|_| anyhow!("Failed to create mouse drag event"))?;
+            let dragged = dragged_button(pressed);
+            let event = CGEvent::new_mouse_event(
+                source,
+                drag_event_type(dragged),
+                point,
+                mouse_button_from_index(dragged),
+            )
+            .map_err(|_| anyhow!("Failed to create mouse drag event"))?;
+            if dragged > 1 {
+                event.set_integer_value_field(
+                    EventField::MOUSE_EVENT_BUTTON_NUMBER,
+                    i64::from(dragged),
+                );
+            }
 
             let flags = modifier_state_to_flags(self.modifier_state.load(Ordering::Relaxed));
             event.set_flags(flags);
@@ -266,17 +269,20 @@ impl EventInjection for MacosEventInjection {
 
         let pressed = self.get_pressed_buttons();
         let (event_type, button) = if pressed != 0 {
-            if pressed & 0x02 != 0 {
-                (CGEventType::RightMouseDragged, CGMouseButton::Right)
-            } else {
-                (CGEventType::LeftMouseDragged, CGMouseButton::Left)
-            }
+            let dragged = dragged_button(pressed);
+            (drag_event_type(dragged), mouse_button_from_index(dragged))
         } else {
             (CGEventType::MouseMoved, CGMouseButton::Left)
         };
 
         let event = CGEvent::new_mouse_event(source, event_type, point, button)
             .map_err(|_| anyhow!("Failed to create mouse event"))?;
+        if pressed != 0 && dragged_button(pressed) > 1 {
+            event.set_integer_value_field(
+                EventField::MOUSE_EVENT_BUTTON_NUMBER,
+                i64::from(dragged_button(pressed)),
+            );
+        }
 
         let flags = modifier_state_to_flags(self.modifier_state.load(Ordering::Relaxed));
         event.set_flags(flags);
@@ -295,6 +301,9 @@ impl EventInjection for MacosEventInjection {
     }
 
     fn inject_mouse_button(&self, button: u8, pressed: bool) -> Result<()> {
+        if button > 7 {
+            bail!("Unsupported mouse button index: {button}");
+        }
         self.set_button_pressed(button, pressed);
 
         let source = self.source.clone();
@@ -382,6 +391,10 @@ impl EventInjection for MacosEventInjection {
             return self.post_caps_lock_flags(is_active);
         }
 
+        if modifier_hid_to_bit(keycode).is_none() && hid_to_app_launch(keycode).is_none() {
+            self.pressed_keys.press(keycode);
+        }
+
         if let Some(media_key) = hid_to_system_media_key(keycode) {
             if self.dry_run {
                 return Ok(());
@@ -438,6 +451,8 @@ impl EventInjection for MacosEventInjection {
             return Ok(());
         }
 
+        self.pressed_keys.release(keycode);
+
         if let Some(media_key) = hid_to_system_media_key(keycode) {
             if self.dry_run {
                 return Ok(());
@@ -493,16 +508,16 @@ impl EventInjection for MacosEventInjection {
         } else {
             ffi::caps_lock_state()?
         };
-        if current == active {
-            return Ok(());
-        }
-        if !self.dry_run {
+        if current != active && !self.dry_run {
             ffi::set_caps_lock_state(active)?;
         }
         if active {
             self.modifier_state.fetch_or(MOD_CAPS_LOCK, Ordering::Relaxed);
         } else {
             self.modifier_state.fetch_and(!MOD_CAPS_LOCK, Ordering::Relaxed);
+        }
+        if current == active {
+            return Ok(());
         }
         self.post_caps_lock_flags(active)
     }
@@ -589,6 +604,9 @@ impl EventInjection for MacosEventInjection {
     }
 
     fn release_all_keys(&self) -> Result<()> {
+        for keycode in self.pressed_keys.held() {
+            let _ = self.inject_key_release(keycode);
+        }
         self.release_modifiers(&self.source)?;
         self.release_mouse_buttons(&self.source);
 
@@ -653,6 +671,22 @@ fn release_mouse_button(source: &CGEventSource, location: CGPoint, button: u8, c
         );
 
         event.post(CGEventTapLocation::HID);
+    }
+}
+
+fn dragged_button(pressed_buttons: u8) -> u8 {
+    if pressed_buttons & 0x02 != 0 {
+        1
+    } else {
+        pressed_buttons.trailing_zeros() as u8
+    }
+}
+
+fn drag_event_type(button: u8) -> CGEventType {
+    match button {
+        0 => CGEventType::LeftMouseDragged,
+        1 => CGEventType::RightMouseDragged,
+        _ => CGEventType::OtherMouseDragged,
     }
 }
 
@@ -1210,6 +1244,31 @@ mod tests {
             injection.modifier_state.load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn dragging_uses_the_button_that_is_held() {
+        assert_eq!(super::dragged_button(0b001), 0);
+        assert_eq!(super::dragged_button(0b011), 1);
+        assert_eq!(super::dragged_button(0b100), 2);
+        assert_eq!(super::dragged_button(0b1000), 3);
+    }
+
+    #[test]
+    fn release_all_keys_releases_regular_keys() {
+        use crate::platform::EventInjection;
+        let injection = super::MacosEventInjection::new_test();
+        injection.inject_key_press(0x04).unwrap();
+        assert_eq!(injection.pressed_keys.held(), vec![0x04]);
+        injection.release_all_keys().unwrap();
+        assert!(injection.pressed_keys.held().is_empty());
+    }
+
+    #[test]
+    fn unsupported_mouse_button_is_refused() {
+        use crate::platform::EventInjection;
+        let injection = super::MacosEventInjection::new_test();
+        assert!(injection.inject_mouse_button(8, true).is_err());
     }
 
     #[test]

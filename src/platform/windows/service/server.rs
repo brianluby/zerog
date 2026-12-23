@@ -43,7 +43,7 @@ static SHUTDOWN_REQUESTED: AtomicIsize = AtomicIsize::new(0);
 static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 /// Sampled console-user SID and the instant it was sampled.
-type ConsoleSidCache = Mutex<Option<(std::time::Instant, Option<Vec<u8>>)>>;
+type ConsoleSidCache = Mutex<Option<(std::time::Instant, u32, Option<Vec<u8>>)>>;
 
 pub fn run_service_main() -> Result<()> {
     let name = super::wide_null(SERVICE_NAME);
@@ -481,7 +481,7 @@ fn serve_connection(connection: ConnectionHandle, session_sid: &[u8]) {
     // Defense in depth: the DACL already limits who can open the pipe, but the
     // DACL alone would still trust anything that got a handle. Refuse any
     // client whose process token does not belong to the session user.
-    if !caller_is_session_user(handle, session_sid) {
+    if !caller_is_session_user(handle, session_sid) || !caller_is_installed_app(handle) {
         return;
     }
     let mut cached: Option<(u64, WindowsEventInjection)> = None;
@@ -667,6 +667,42 @@ fn caller_is_session_user(handle: HANDLE, session_sid: &[u8]) -> bool {
     }
 }
 
+fn caller_is_installed_app(handle: HANDLE) -> bool {
+    let mut process_id = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(handle, &mut process_id) } == 0 || process_id == 0 {
+        return false;
+    }
+    process_image_path(process_id).is_some_and(|path| is_installed_app_path(&path))
+}
+
+fn is_installed_app_path(path: &std::path::Path) -> bool {
+    let is_app = path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ZeroG.exe"));
+    is_app && super::client::is_in_secure_directory(path)
+}
+
+fn process_image_path(process_id: u32) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u16; 32768];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            buffer.as_mut_ptr(),
+            &mut length,
+        );
+        CloseHandle(process);
+        (ok != 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]).into())
+    }
+}
+
 /// True while the console session is still owned by the user this connection
 /// was accepted for. The console user is cached briefly so the check is cheap
 /// on the input hot path.
@@ -676,11 +712,17 @@ fn session_still_current(expected_sid: &[u8]) -> bool {
     static CACHE: OnceLock<ConsoleSidCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    let session_id =
+        unsafe { windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
     let fresh = match guard.as_ref() {
-        Some((checked_at, sid)) if checked_at.elapsed() < CACHE_TTL => Some(sid.clone()),
+        Some((checked_at, cached_session, sid))
+            if checked_at.elapsed() < CACHE_TTL && *cached_session == session_id =>
+        {
+            Some(sid.clone())
+        }
         _ => {
             let sid = active_console_user_sid();
-            *guard = Some((std::time::Instant::now(), sid.clone()));
+            *guard = Some((std::time::Instant::now(), session_id, sid.clone()));
             Some(sid)
         }
     };
@@ -817,6 +859,17 @@ mod tests {
             DisconnectNamedPipe(listener);
             CloseHandle(listener);
         }
+    }
+
+    #[test]
+    fn only_the_installed_app_may_drive_the_service() {
+        let own_path = process_image_path(unsafe { GetCurrentProcessId() }).expect("own path");
+        assert!(own_path.is_file());
+        assert!(!is_installed_app_path(&own_path));
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("ZeroG.exe");
+        std::fs::write(&copy, "").unwrap();
+        assert!(!is_installed_app_path(&copy));
     }
 
     #[test]

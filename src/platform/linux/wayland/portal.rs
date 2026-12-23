@@ -40,6 +40,27 @@ mod inner {
         shutdown_signal().send_replace(true);
     }
 
+    #[derive(Debug)]
+    struct PortalRequestCancelled;
+
+    impl std::fmt::Display for PortalRequestCancelled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("portal request was cancelled by user")
+        }
+    }
+
+    impl std::error::Error for PortalRequestCancelled {}
+
+    pub(crate) fn is_cancelled(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.is::<PortalRequestCancelled>()
+                || matches!(
+                    cause.downcast_ref::<ashpd::Error>(),
+                    Some(ashpd::Error::Response(ResponseError::Cancelled))
+                )
+        })
+    }
+
     async fn run_portal_setup<T>(
         mut shutdown: tokio::sync::watch::Receiver<bool>,
         setup: impl std::future::Future<Output = Result<T>>,
@@ -99,7 +120,7 @@ mod inner {
         match response {
             Response::Ok(r) => Ok(r),
             Response::Err(ResponseError::Cancelled) => {
-                anyhow::bail!("portal request was cancelled by user")
+                Err(PortalRequestCancelled.into())
             }
             Response::Err(ResponseError::Other) => anyhow::bail!("portal request failed"),
         }
@@ -151,6 +172,7 @@ mod inner {
     pub(crate) struct PortalSession {
         rd_state: Mutex<PortalRdState>,
         ic_state: Mutex<PortalIcState>,
+        rd_failure: Mutex<Option<String>>,
         restore_token: Mutex<Option<String>>,
         token_path: PathBuf,
         ic_restore_token: Mutex<Option<String>>,
@@ -181,6 +203,7 @@ mod inner {
             Ok(Self {
                 rd_state: Mutex::new(PortalRdState::default()),
                 ic_state: Mutex::new(PortalIcState::default()),
+                rd_failure: Mutex::new(None),
                 restore_token: Mutex::new(restore_token),
                 token_path,
                 ic_restore_token: Mutex::new(ic_restore_token),
@@ -202,58 +225,17 @@ mod inner {
         /// and obtains an EIS fd for libei connections. The EIS fd can then be
         /// consumed via `take_rd_eis_fd()`.
         pub(crate) fn create_rd_session(&self) -> Result<()> {
-            wayland_block_on(run_portal_setup(shutdown_signal().subscribe(), async {
-                let rd = RemoteDesktop::new()
-                    .await
-                    .context("failed to create RemoteDesktop proxy")?;
-
-                let session = rd
-                    .create_session()
-                    .await
-                    .context("failed to create RemoteDesktop session")?;
-
-                // Load restore token for session resumption.
+            let result = wayland_block_on(run_portal_setup(shutdown_signal().subscribe(), async {
                 let token = self.restore_token.lock().unwrap().clone();
-
-                rd.select_devices(
-                    &session,
-                    DeviceType::Pointer | DeviceType::Keyboard,
-                    token.as_deref(),
-                    PersistMode::ExplicitlyRevoked,
-                )
-                .await
-                .context("failed to select devices")?
-                .response()
-                .context("device selection was denied")?;
-
-                let started = rd
-                    .start(&session, None)
-                    .await
-                    .context("failed to start RemoteDesktop session")?;
-
-                let response = started
-                    .response()
-                    .context("RemoteDesktop session was denied by user")?;
-
-                let granted = response.devices();
-                info!(
-                    "RemoteDesktop session started, granted devices: {:?}",
-                    granted
-                );
-
-                // Persist the restore token if provided.
-                if let Some(new_token) = response.restore_token() {
-                    if let Err(e) = self.persist_token(new_token) {
-                        warn!("Failed to persist portal restore token: {e}");
+                let (eis_fd, granted) = match self.start_rd_session(token.as_deref()).await {
+                    Err(e) if token.is_some() && !is_cancelled(&e) => {
+                        warn!("RemoteDesktop session with cached restore token failed ({e:#}), retrying without token");
+                        let _ = std::fs::remove_file(&self.token_path);
+                        *self.restore_token.lock().unwrap() = None;
+                        self.start_rd_session(None).await?
                     }
-                    *self.restore_token.lock().unwrap() = Some(new_token.to_string());
-                }
-
-                // Get the EIS fd for libei.
-                let eis_fd = rd
-                    .connect_to_eis(&session)
-                    .await
-                    .context("failed to connect to EIS (RemoteDesktop v2+ required)")?;
+                    started => started?,
+                };
 
                 let mut state = self.rd_state.lock().unwrap();
                 state.eis_fd = Some(eis_fd);
@@ -261,7 +243,74 @@ mod inner {
                 state.granted_devices = Some(granted);
 
                 Ok(())
-            }))
+            }));
+            *self.rd_failure.lock().unwrap() = result.as_ref().err().map(|e| format!("{e:#}"));
+            result
+        }
+
+        pub(crate) fn take_rd_failure(&self) -> Option<String> {
+            self.rd_failure.lock().unwrap().take()
+        }
+
+        async fn start_rd_session(
+            &self,
+            token: Option<&str>,
+        ) -> Result<(OwnedFd, BitFlags<DeviceType>)> {
+            let rd = RemoteDesktop::new()
+                .await
+                .context("failed to create RemoteDesktop proxy")?;
+
+            let session = rd
+                .create_session()
+                .await
+                .context("failed to create RemoteDesktop session")?;
+
+            rd.select_devices(
+                &session,
+                DeviceType::Pointer | DeviceType::Keyboard,
+                token,
+                PersistMode::ExplicitlyRevoked,
+            )
+            .await
+            .context("failed to select devices")?
+            .response()
+            .context("device selection was denied")?;
+
+            let started = rd
+                .start(&session, None)
+                .await
+                .context("failed to start RemoteDesktop session")?;
+
+            let response = started
+                .response()
+                .context("RemoteDesktop session was denied by user")?;
+
+            let granted = response.devices();
+            info!(
+                "RemoteDesktop session started, granted devices: {:?}",
+                granted
+            );
+            if !granted.contains(DeviceType::Pointer | DeviceType::Keyboard) {
+                anyhow::bail!(
+                    "the desktop allowed only {granted:?}; ZeroG needs both mouse and keyboard control"
+                );
+            }
+
+            // Get the EIS fd for libei.
+            let eis_fd = rd
+                .connect_to_eis(&session)
+                .await
+                .context("failed to connect to EIS (RemoteDesktop v2+ required)")?;
+
+            // Persist the restore token if provided.
+            if let Some(new_token) = response.restore_token() {
+                if let Err(e) = self.persist_token(new_token) {
+                    warn!("Failed to persist portal restore token: {e}");
+                }
+                *self.restore_token.lock().unwrap() = Some(new_token.to_string());
+            }
+
+            Ok((eis_fd, granted))
         }
 
         /// Create an InputCapture session via the portal.
@@ -365,6 +414,7 @@ mod inner {
 
                 let (session_handle, granted) = match self.create_ic_session_v2(&conn, &ic_proxy).await {
                     Ok(res) => res,
+                    Err(e) if is_cancelled(&e) => return Err(e),
                     Err(e) => {
                         debug!("InputCapture v2 failed ({e}), falling back to v1");
                         self.create_ic_session_v1(&conn, &ic_proxy).await?
@@ -375,6 +425,13 @@ mod inner {
                     "InputCapture session started, granted capabilities: {:?}",
                     granted
                 );
+                if !granted.contains(Capabilities::Keyboard | Capabilities::Pointer) {
+                    self.remove_ic_token();
+                    *self.ic_restore_token.lock().unwrap() = None;
+                    anyhow::bail!(
+                        "the desktop allowed only {granted:?}; ZeroG needs both mouse and keyboard capture"
+                    );
+                }
 
                 let eis_options: HashMap<&str, Value<'_>> = HashMap::new();
                 let eis_fd_raw: ashpd::zbus::zvariant::OwnedFd = ic_proxy
@@ -552,7 +609,7 @@ mod inner {
 
             let results = match start_res {
                 Ok(r) => r,
-                Err(e) if saved_token.is_some() => {
+                Err(e) if saved_token.is_some() && !is_cancelled(&e) => {
                     warn!("Start with cached InputCapture restore token failed ({e}), retrying without token");
                     self.remove_ic_token();
                     *self.ic_restore_token.lock().unwrap() = None;
@@ -810,6 +867,16 @@ mod inner {
     mod tests {
         use super::*;
         use std::path::PathBuf;
+
+        #[test]
+        fn a_declined_dialog_is_told_apart_from_other_failures() {
+            let declined = anyhow::Error::from(PortalRequestCancelled).context("starting capture");
+            assert!(is_cancelled(&declined));
+            let declined = anyhow::Error::from(ashpd::Error::Response(ResponseError::Cancelled))
+                .context("starting control");
+            assert!(is_cancelled(&declined));
+            assert!(!is_cancelled(&anyhow::anyhow!("portal request failed")));
+        }
 
         #[tokio::test]
         async fn portal_setup_completes_before_shutdown() {

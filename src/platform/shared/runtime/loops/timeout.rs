@@ -148,8 +148,9 @@ pub(crate) fn run_timeout_check(
                 continue;
             }
 
-            recover_from_peer_loss(ctx, resolved_peer_id.as_deref(), addr, "connection_closed");
-            smoother.deactivate();
+            if recover_from_peer_loss(ctx, resolved_peer_id.as_deref(), addr, "connection_closed") {
+                smoother.deactivate();
+            }
             if let Some(sync) = ctx.clipboard_sync.as_ref() {
                 sync.on_peer_disconnect();
             }
@@ -158,7 +159,11 @@ pub(crate) fn run_timeout_check(
             }
             endpoint.close_duplicate(&conn, b"connection closed");
             if let Some(id) = resolved_peer_id {
-                ctx.network.publish_lost(&id);
+                if conn.closed_with_reason(b"peer unpaired") {
+                    ctx.network.publish_unpaired(&id);
+                } else {
+                    ctx.network.publish_lost(&id);
+                }
             }
         }
     }
@@ -167,9 +172,7 @@ pub(crate) fn run_timeout_check(
         let active_target = ctx.network.active_target();
         let target_live = active_target.is_some_and(|addr| {
             let ref_us = ctx.network.timeout_reference_us(addr);
-            let conn_live = endpoint
-                .connection_for_addr(addr)
-                .is_some_and(|conn| !conn.is_closed());
+            let conn_live = ctx.network.connection_for_addr(addr).is_some();
             conn_live
                 && ref_us > 0
                 && now_us.saturating_sub(ref_us) <= super::PEER_TIMEOUT.as_micros() as u64
@@ -187,7 +190,7 @@ pub(crate) fn recover_from_peer_loss(
     peer_id: Option<&str>,
     addr: std::net::SocketAddr,
     reason: &'static str,
-) {
+) -> bool {
     if let Some(sync) = ctx.transfer_sync.as_ref() {
         sync.notify_peer_disconnected(peer_id);
     }
@@ -215,7 +218,7 @@ pub(crate) fn recover_from_peer_loss(
         peer_id,
         addr,
     ) {
-        return;
+        return false;
     }
 
     let (pending_handoff, runtime_recovery) =
@@ -248,4 +251,5 @@ pub(crate) fn recover_from_peer_loss(
         .mode_phase
         .restore_local(&*ctx.injection, recovery);
     ctx.mode_phase.record_transition(ctx.network.mono_us());
+    true
 }

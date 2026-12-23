@@ -48,7 +48,7 @@ impl ConnectedPeer {
             addrs: vec![self.listen_addr],
             hostname: self.name.clone(),
             fullname: format!(
-                "{}.{}",
+                "{}-session.{}",
                 self.peer_id,
                 crate::core::policies::DISCOVERY_SERVICE_TYPE
             ),
@@ -76,11 +76,14 @@ impl DialState {
     }
 }
 
+const MAX_REMEMBERED_ADDRS: usize = 8;
+
 #[derive(Debug, Default)]
 struct KnownPeer {
     discovered: Option<DiscoveredPeer>,
     connected: Option<ConnectedPeer>,
     dial: DialState,
+    expired_while_in_use: bool,
 }
 
 #[derive(Debug, Default)]
@@ -111,12 +114,15 @@ impl PeerStore {
         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
         let peer_id = peer.peer_id.clone();
         let entry = registry.peers.entry(peer_id).or_default();
+        entry.expired_while_in_use = false;
         if let Some(existing) = &mut entry.discovered {
-            for addr in peer.addrs {
+            let previous = std::mem::replace(&mut existing.addrs, peer.addrs);
+            for addr in previous {
                 if !existing.addrs.contains(&addr) {
                     existing.addrs.push(addr);
                 }
             }
+            existing.addrs.truncate(MAX_REMEMBERED_ADDRS);
             existing.primary_addr = peer.primary_addr;
             existing.hostname = peer.hostname;
             existing.fullname = peer.fullname;
@@ -137,7 +143,9 @@ impl PeerStore {
             // seeded this entry with the last known listen address,
             // which SessionLost auto-reconnect depends on. Once
             // disconnected, a later expiry clears it as before.
-            if peer.connected.is_none() {
+            if peer.connected.is_some() {
+                peer.expired_while_in_use = true;
+            } else {
                 peer.discovered = None;
                 if peer_id.starts_with("direct-") {
                     peer.dial = DialState::Idle;
@@ -291,6 +299,44 @@ impl PeerStore {
         self.set_dial_state(peer_id, DialState::Idle);
     }
 
+    pub(super) fn drop_if_expired(&self, peer_id: &str) -> bool {
+        let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
+        let expired = registry
+            .peers
+            .get(peer_id)
+            .is_some_and(|peer| peer.connected.is_none() && peer.expired_while_in_use);
+        if expired {
+            registry.peers.remove(peer_id);
+        }
+        expired
+    }
+
+    pub(super) fn needs_subnet_scan(&self) -> bool {
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        registry.peers.values().all(|peer| {
+            peer.connected.is_none()
+                && !peer.dial.is_dial_in_flight()
+                && peer
+                    .discovered
+                    .as_ref()
+                    .is_none_or(|discovered| !is_advertised(discovered))
+        })
+    }
+
+    pub(super) fn subnet_scan_peer_ids(&self) -> Vec<String> {
+        let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        registry
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.discovered
+                    .as_ref()
+                    .is_some_and(|discovered| discovered.fullname.contains("-subnet."))
+            })
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect()
+    }
+
     pub(super) fn prepare_for_restart(&self) {
         let mut registry = self.registry.write().unwrap_or_else(|e| e.into_inner());
         for (_peer_id, lifecycle) in &mut registry.peers {
@@ -320,6 +366,13 @@ impl PeerStore {
     }
 
     fn prune_peer_if_idle(registry: &mut PeerRegistry, peer_id: &str) {
+        if let Some(peer) = registry.peers.get_mut(peer_id)
+            && peer.connected.is_none()
+            && matches!(peer.dial, DialState::Idle)
+            && peer_id.starts_with("direct-")
+        {
+            peer.discovered = None;
+        }
         let should_remove = registry.peers.get(peer_id).is_some_and(|peer| {
             peer.discovered.is_none()
                 && peer.connected.is_none()
@@ -539,6 +592,12 @@ impl PeerStore {
     }
 }
 
+fn is_advertised(peer: &DiscoveredPeer) -> bool {
+    !["-subnet.", "-direct.", "-session."]
+        .iter()
+        .any(|marker| peer.fullname.contains(marker))
+}
+
 fn virtual_bounds_snapshot(bounds: DisplayBounds) -> VirtualBoundsSnapshot {
     VirtualBoundsSnapshot {
         x: bounds.x,
@@ -719,6 +778,18 @@ mod tests {
         assert_eq!(store.discovered_peer("peer-a").unwrap().hostname, "alpha.local");
         assert!(!store.is_connected("peer-a"));
         assert_eq!(store.dial_state("peer-a"), DialState::Idle);
+    }
+
+    #[test]
+    fn remembered_addresses_are_capped_with_the_newest_first() {
+        let store = PeerStore::default();
+        for port in 1..=20 {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000 + port));
+            store.remember_discovered(discovered_peer("peer-a", addr, "alpha.local"));
+        }
+        let addrs = store.discovered_peer("peer-a").unwrap().addrs;
+        assert_eq!(addrs.len(), MAX_REMEMBERED_ADDRS);
+        assert_eq!(addrs[0].port(), 40_020);
     }
 
     #[test]

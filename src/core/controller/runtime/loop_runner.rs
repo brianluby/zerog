@@ -158,8 +158,9 @@ impl ControllerLoop {
                 return ControllerTaskEvent::None;
             }
             tokio::time::sleep(crate::core::policies::SUBNET_SCAN_TRIGGER_GRACE).await;
+            let mut missed_once = std::collections::HashSet::new();
             loop {
-                if !peers.is_empty() {
+                if !peers.needs_subnet_scan() {
                     tokio::time::sleep(crate::core::policies::SUBNET_SCAN_POLL_INTERVAL).await;
                     continue;
                 }
@@ -173,6 +174,19 @@ impl ControllerLoop {
                     )
                     .scan(local_peer.clone(), port)
                     .await;
+                for peer_id in peers.subnet_scan_peer_ids() {
+                    if discovered.iter().any(|peer| peer.peer_id == peer_id) {
+                        missed_once.remove(&peer_id);
+                    } else if !missed_once.insert(peer_id.clone()) {
+                        missed_once.remove(&peer_id);
+                        let _ = controller_tx
+                            .send(ControllerEvent::Discovery(DiscoveryEvent::Removed {
+                                fullname: String::new(),
+                                peer_id,
+                            }))
+                            .await;
+                    }
+                }
                 for peer in discovered {
                     let _ = controller_tx
                         .send(ControllerEvent::Discovery(DiscoveryEvent::Discovered(peer)))
@@ -653,6 +667,9 @@ impl ControllerLoop {
             // leave connecting/pairing/backoff state.
             self.clear_pairing_waiters(peer_id);
             self.peers.set_idle(peer_id);
+            if peer_id.starts_with("direct-") {
+                let _ = self.updates.send(PeerUpdate::Removed(peer_id.clone()));
+            }
             let _ = self
                 .updates
                 .send(PeerUpdate::Discovered(self.peer_snapshots()));

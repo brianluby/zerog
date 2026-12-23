@@ -116,7 +116,9 @@ impl SubnetScanner {
 
         let handshake_fut = async {
             let (mut send, mut recv) = conn.connection().open_bi().await.ok()?;
-            write_hello_message(&mut send, &local_peer).await.ok()?;
+            let mut probe_peer = local_peer.clone().with_auto_connect(true);
+            probe_peer.listen_port = Some(crate::core::handshake::PROBE_LISTEN_PORT);
+            write_hello_message(&mut send, &probe_peer).await.ok()?;
             send.finish().ok()?;
             let remote_peer = read_hello_message(&mut recv).await.ok()?;
             Some(remote_peer)

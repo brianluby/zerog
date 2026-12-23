@@ -382,28 +382,47 @@ pub fn load_or_default() -> Result<AppConfig> {
 /// Returns an error if the directory cannot be created or the file cannot be written.
 pub fn save(config: &AppConfig) -> Result<PathBuf> {
     let _guard = CONFIG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut to_save = config.clone();
+    if let Some(existing) = read_existing_config()? {
+        if to_save.identity.peer_id.is_none() {
+            to_save.identity.peer_id = existing.identity.peer_id;
+        }
+        if to_save.license_key.is_none() {
+            to_save.license_key = existing.license_key;
+        }
+    }
+    write_config(&to_save)
+}
+
+fn read_existing_config() -> Result<Option<AppConfig>> {
+    let path = config_path()?;
+    let source = if path.exists() {
+        path
+    } else if let Some(legacy) = legacy_config_path()? {
+        legacy
+    } else {
+        return Ok(None);
+    };
+    let raw = fs::read_to_string(&source)
+        .with_context(|| format!("Failed to read config file at {}", source.display()))?;
+    toml::from_str::<AppConfig>(&raw)
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "Config file at {} is not valid; fix or remove it before saving",
+                source.display()
+            )
+        })
+}
+
+fn write_config(config: &AppConfig) -> Result<PathBuf> {
     let path = config_path()?;
     let parent = path
         .parent()
         .context("Invalid config path: missing parent directory")?;
     fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
-
-    let mut to_save = config.clone();
-    if path.exists() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(existing) = toml::from_str::<AppConfig>(&raw) {
-                if to_save.identity.peer_id.is_none() && existing.identity.peer_id.is_some() {
-                    to_save.identity.peer_id = existing.identity.peer_id;
-                }
-                if to_save.license_key.is_none() && existing.license_key.is_some() {
-                    to_save.license_key = existing.license_key;
-                }
-            }
-        }
-    }
-
-    let encoded = toml::to_string_pretty(&to_save).context("Failed to serialize config as TOML")?;
+    let encoded = toml::to_string_pretty(config).context("Failed to serialize config as TOML")?;
     write_private_file(&path, encoded.as_bytes())
         .with_context(|| format!("Failed to write config file at {}", path.display()))?;
     Ok(path)
@@ -416,9 +435,10 @@ pub fn load_license_status() -> crate::core::license::LicenseStatus {
 }
 
 pub fn save_license_key(key: Option<String>) -> Result<crate::core::license::LicenseStatus> {
-    let mut config = load_or_default()?;
+    let _guard = CONFIG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = read_existing_config()?.unwrap_or_default();
     config.license_key = key;
-    save(&config)?;
+    write_config(&config)?;
     Ok(config.license_status())
 }
 
@@ -845,6 +865,33 @@ max_events_per_packet = 32
             );
             assert_eq!(loaded.layout.placements.len(), 1);
             assert_eq!(loaded.layout.placements[0].peer_id, "peer-b");
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn saving_keeps_the_license_until_it_is_removed() {
+        with_temp_home(|| {
+            save_license_key(Some("stored-key".to_string())).unwrap();
+            save(&AppConfig::default()).unwrap();
+            assert_eq!(
+                load_or_default().unwrap().license_key.as_deref(),
+                Some("stored-key")
+            );
+            save_license_key(None).unwrap();
+            assert_eq!(load_or_default().unwrap().license_key, None);
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn saving_refuses_to_replace_an_unreadable_config() {
+        with_temp_home(|| {
+            let path = save(&AppConfig::default()).unwrap();
+            fs::write(&path, "[layout\nnot toml").unwrap();
+            assert!(save(&AppConfig::default()).is_err());
+            assert!(save_license_key(Some("key".to_string())).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "[layout\nnot toml");
         });
     }
 

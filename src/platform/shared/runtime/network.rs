@@ -116,8 +116,13 @@ pub(crate) struct PeerTraffic {
     /// identify which peer owns a given connection address so that
     /// `mark_packet_received` / `mark_peer_reachable` succeed regardless
     /// of which connection a datagram arrives on.
-    current_layout_update: Mutex<Option<LayoutUpdateEvent>>,
+    layout_edit: Mutex<Option<LayoutEdit>>,
     session_event_tx: Mutex<Option<crossbeam_channel::Sender<SessionEvent>>>,
+}
+
+struct LayoutEdit {
+    update: LayoutUpdateEvent,
+    delivered_to: std::collections::HashSet<String>,
 }
 
 impl PeerTraffic {
@@ -152,7 +157,7 @@ impl PeerTraffic {
                 peers: PeerRegistry::new(),
                 control_tx,
                 control_rx,
-                current_layout_update: Mutex::new(None),
+                layout_edit: Mutex::new(None),
                 session_event_tx: Mutex::new(Some(session_event_tx)),
             },
             session_event_rx,
@@ -170,11 +175,52 @@ impl PeerTraffic {
         self.endpoint.close();
     }
 
-    pub(crate) fn set_current_layout_update(&self, update: Option<LayoutUpdateEvent>) {
-        *self
-            .current_layout_update
-            .lock()
-            .expect("current_layout_update lock poisoned") = update;
+    pub(crate) fn record_layout_edit(&self, update: LayoutUpdateEvent) {
+        let delivered_to = self
+            .peers
+            .peer_addrs()
+            .into_iter()
+            .filter(|addr| self.connection_for_addr(*addr).is_some())
+            .filter_map(|addr| self.peer_id_for_addr(addr))
+            .collect();
+        *self.layout_edit.lock().expect("layout_edit lock poisoned") = Some(LayoutEdit {
+            update,
+            delivered_to,
+        });
+    }
+
+    pub(crate) fn send_missed_layout_edit(&self, peer_id: &str, conn: &Arc<TrackedConnection>) {
+        let mut guard = self.layout_edit.lock().expect("layout_edit lock poisoned");
+        let Some(edit) = guard.as_mut() else {
+            return;
+        };
+        if edit.delivered_to.contains(peer_id) {
+            return;
+        }
+        let event = Event::LayoutUpdate {
+            update: edit.update.clone(),
+        };
+        match self.send_on(conn, vec![event]) {
+            Ok(()) => {
+                edit.delivered_to.insert(peer_id.to_string());
+            }
+            Err(error) => debug!(error = %error, peer_id, "failed to send missed layout edit"),
+        }
+    }
+
+    pub(crate) fn accepts_layout_from(&self, peer_id: &str, timestamp: u64) -> bool {
+        let mut guard = self.layout_edit.lock().expect("layout_edit lock poisoned");
+        let Some(edit) = guard.as_mut() else {
+            return true;
+        };
+        if edit.delivered_to.contains(peer_id) {
+            return true;
+        }
+        if edit.update.timestamp > timestamp {
+            return false;
+        }
+        edit.delivered_to.insert(peer_id.to_string());
+        true
     }
 
     pub(crate) fn control_receiver(&self) -> &crossbeam_channel::Receiver<QueuedControl> {
@@ -393,6 +439,12 @@ impl PeerTraffic {
         self.peers.remove_conn_addr(addr)
     }
 
+    pub(crate) fn forget_unregistered_conn_addr(&self, addr: SocketAddr) {
+        if self.connection_for_addr(addr).is_none() {
+            self.peers.remove_unregistered_conn_addr(addr);
+        }
+    }
+
     fn send_session_event(&self, event: SessionEvent) {
         if let Ok(guard) = self.session_event_tx.lock()
             && let Some(tx) = guard.as_ref()
@@ -512,7 +564,7 @@ impl PeerTraffic {
     }
 
     pub(crate) fn peer_listing(&self) -> Vec<PeerRuntimeStateSnapshot> {
-        self.peers.peer_listing()
+        self.peers.peer_listing(self.mono_us())
     }
 
     pub(crate) fn get_throughput_metrics(&self) -> ThroughputMetrics {
@@ -786,7 +838,7 @@ impl NetworkStateTrait for PeerTraffic {
     }
 
     fn has_any_peer(&self) -> bool {
-        !self.peers.peer_listing().is_empty()
+        !self.peers.peer_listing(self.mono_us()).is_empty()
     }
 
     fn connected_peer_count(&self) -> usize {

@@ -77,12 +77,7 @@ impl CrossingGate {
 
 pub(crate) fn handle_local_mouse_move(ctx: &ThreadContext, x: i32, y: i32, dx: i32, dy: i32) {
     let sample_us = ctx.network.mono_us();
-    if let Err(err) = ctx
-        .extent
-        .refresh_topology_if_due(&*ctx.display, sample_us)
-    {
-        debug!(error = %err, "failed to refresh display topology");
-    }
+    super::refresh_topology(ctx, sample_us);
     handle_owner_cursor_position(ctx, sample_us, x, y, dx, dy, None);
 }
 
@@ -135,15 +130,15 @@ fn handle_owner_mouse_move(
         return;
     };
 
-    // Motion from the peer driving this cursor may hand it straight back to
-    // that peer. Any other neighbour is reached by asking the driver to hand
+    // While a peer drives this cursor it may be handed straight back to that
+    // peer. Any other neighbour is reached by asking the driver to hand
     // the cursor on, since the driver's input would otherwise keep arriving
     // here after this machine stopped owning the cursor.
-    if return_motion.is_some() {
-        let Some((driver_peer_id, driver_addr, motion_session_id)) = ctx.mode_phase.receiving_session()
-        else {
-            return;
-        };
+    let receiving = ctx.mode_phase.receiving_session();
+    if return_motion.is_some() && receiving.is_none() {
+        return;
+    }
+    if let Some((driver_peer_id, driver_addr, motion_session_id)) = receiving {
         if target.contact.peer_id != driver_peer_id && target.contact.addr != driver_addr {
             request_redirect(
                 ctx,

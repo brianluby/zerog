@@ -155,6 +155,17 @@ impl PeerRegistry {
         self.state.lock().unwrap().peer_id_by_addr.remove(&addr)
     }
 
+    pub(crate) fn remove_unregistered_conn_addr(&self, addr: SocketAddr) {
+        let mut state = self.state.lock().unwrap();
+        let registered = state
+            .peer_id_by_addr
+            .get(&addr)
+            .is_some_and(|peer_id| state.peers.contains_key(peer_id));
+        if !registered {
+            state.peer_id_by_addr.remove(&addr);
+        }
+    }
+
     pub(crate) fn remove_peer(&self, peer_id: &str) {
         let mut state = self.state.lock().unwrap();
         state.peer_id_by_addr.retain(|_, id| id != peer_id);
@@ -314,7 +325,7 @@ impl PeerRegistry {
     }
 
     /// Sorted snapshot listing of peers that have a primary address.
-    pub(crate) fn peer_listing(&self) -> Vec<PeerRuntimeStateSnapshot> {
+    pub(crate) fn peer_listing(&self, now_us: u64) -> Vec<PeerRuntimeStateSnapshot> {
         let state = self.state.lock().unwrap();
         let mut runtime: Vec<_> = state
             .peers
@@ -331,7 +342,7 @@ impl PeerRegistry {
                     },
                     connection_status: peer.connection_status(),
                     last_transport_rx_ms: (peer.last_received_us > 0)
-                        .then_some(peer.last_received_us / 1000),
+                        .then_some(now_us.saturating_sub(peer.last_received_us) / 1000),
                     screen: peer.screen_name.clone(),
                     virtual_bounds: peer.display_bounds,
                 })

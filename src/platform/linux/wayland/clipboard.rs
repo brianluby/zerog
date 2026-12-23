@@ -8,8 +8,8 @@
 //! For native Wayland, clipboard sync is not available.
 
 use crate::core::platform::traits::{ClipboardError, ClipboardManager};
+use crate::platform::linux::bounded_command::{capture_output, feed_input};
 use crate::platform::linux::x11::clipboard::X11ClipboardManager;
-use std::io::Write;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -80,10 +80,7 @@ impl WaylandClipboardManager {
     }
 
     fn paste(args: &[&str]) -> Result<Option<String>, ClipboardError> {
-        let output = Command::new("wl-paste")
-            .args(args)
-            .output()
-            .map_err(|e| ClipboardError::PlatformError(format!("wl-paste failed: {e}")))?;
+        let output = capture_output(Command::new("wl-paste").args(args))?;
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
             if error.trim() == "Nothing is copied" {
@@ -129,24 +126,11 @@ impl ClipboardManager for WaylandClipboardManager {
                     ClipboardError::PlatformError("Failed to acquire clipboard lock".into())
                 })?;
 
-                let mut child = Command::new("wl-copy")
-                    .arg("--type")
-                    .arg("text/plain;charset=utf-8")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| {
-                        ClipboardError::PlatformError(format!("wl-copy spawn failed: {}", e))
-                    })?;
-
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(content.as_bytes()).map_err(|e| {
-                        ClipboardError::PlatformError(format!("wl-copy stdin failed: {}", e))
-                    })?;
-                }
-
-                let status = child.wait().map_err(|e| {
-                    ClipboardError::PlatformError(format!("wl-copy wait failed: {}", e))
-                })?;
+                let status = feed_input(
+                    Command::new("wl-copy").args(["--type", "text/plain;charset=utf-8"]),
+                    content.as_bytes(),
+                )?
+                .status;
 
                 if status.success() {
                     Ok(())
@@ -168,12 +152,8 @@ impl ClipboardManager for WaylandClipboardManager {
                     ClipboardError::PlatformError("Failed to acquire clipboard lock".into())
                 })?;
 
-                let status = Command::new("wl-copy")
-                    .arg("--clear")
-                    .status()
-                    .map_err(|e| {
-                        ClipboardError::PlatformError(format!("wl-copy clear wait failed: {}", e))
-                    })?;
+                let status =
+                    feed_input(Command::new("wl-copy").arg("--clear"), b"")?.status;
 
                 if status.success() {
                     Ok(())

@@ -37,6 +37,7 @@ pub(crate) struct StartupGuard {
     discovery: Option<Discovery>,
     platform: Option<Arc<dyn crate::core::platform::PlatformEngine>>,
     session: Option<Arc<dyn crate::core::platform::SessionEngine>>,
+    endpoint: Option<Arc<Endpoint>>,
 }
 
 impl StartupGuard {
@@ -45,12 +46,14 @@ impl StartupGuard {
             discovery: Some(discovery),
             platform: None,
             session: None,
+            endpoint: None,
         }
     }
 
     pub(super) fn complete(mut self) -> Discovery {
         self.platform.take();
         self.session.take();
+        self.endpoint.take();
         self.discovery
             .take()
             .expect("startup guard must own discovery")
@@ -64,6 +67,9 @@ impl Drop for StartupGuard {
         }
         if let Some(session) = self.session.take() {
             let _ = session.shutdown();
+        }
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.close();
         }
 
         if let Some(mut discovery) = self.discovery.take() {
@@ -110,6 +116,8 @@ impl RunningController {
             )
             .map_err(|e| CoreError::Engine(format!("failed to create QUIC endpoint: {}", e)))?,
         );
+
+        startup_guard.endpoint = Some(Arc::clone(&quic_endpoint));
 
         Self::configure_engine(&session, Arc::clone(&quic_endpoint), config, identity)?;
         session
@@ -342,6 +350,9 @@ impl RunningController {
             let _ = self.updates.send(PeerUpdate::ConnectionLost {
                 peer_id: peer_id.to_string(),
             });
+        }
+        if self.peers.drop_if_expired(peer_id) {
+            let _ = self.updates.send(PeerUpdate::Removed(peer_id.to_string()));
         }
         Ok(connected)
     }

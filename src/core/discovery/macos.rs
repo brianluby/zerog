@@ -228,6 +228,12 @@ unsafe extern "C" fn on_browse(
     let s_name = unsafe { CStr::from_ptr(service_name) };
     let r_type = unsafe { CStr::from_ptr(regtype) };
     let r_dom = unsafe { CStr::from_ptr(reply_domain) };
+    let service_key = format!(
+        "{}.{}.{}.",
+        s_name.to_string_lossy(),
+        r_type.to_string_lossy().trim_end_matches('.'),
+        r_dom.to_string_lossy().trim_end_matches('.'),
+    );
 
     if (flags & K_DNSSERVICE_FLAGS_ADD) != 0 {
         if let Some(res) = resolve_service(interface_index, s_name, r_type, r_dom) {
@@ -237,7 +243,9 @@ unsafe extern "C" fn on_browse(
                 }
             }
             let peer_id = match res.txt_props.get("peer_id") {
-                Some(id) if !id.trim().is_empty() => id.clone(),
+                Some(id) if crate::core::peer_state::is_valid_remote_peer_id(id.trim()) => {
+                    id.trim().to_string()
+                }
                 _ => return,
             };
             if let Some(local_id) = &ctx.local_peer_id {
@@ -267,7 +275,7 @@ unsafe extern "C" fn on_browse(
             });
             if let Some(&primary_addr) = addrs.first() {
                 ctx.known_peers
-                    .insert((res.fullname.clone(), interface_index), peer_id.clone());
+                    .insert((service_key, interface_index), peer_id.clone());
                 let peer = DiscoveredPeer {
                     peer_id,
                     primary_addr,
@@ -276,22 +284,16 @@ unsafe extern "C" fn on_browse(
                     fullname: res.fullname,
                     platform,
                 };
-                let _ = ctx.event_tx.try_send(DiscoveryEvent::Discovered(peer));
+                let _ = ctx.event_tx.blocking_send(DiscoveryEvent::Discovered(peer));
             }
         }
     } else {
-        let fn_guess = format!(
-            "{}.{}.{}.",
-            s_name.to_string_lossy(),
-            r_type.to_string_lossy().trim_end_matches('.'),
-            r_dom.to_string_lossy().trim_end_matches('.'),
-        );
         if let Some(event) = Discovery::remove_interface_service(
             &mut ctx.known_peers,
-            fn_guess,
+            service_key,
             interface_index,
         ) {
-            let _ = ctx.event_tx.try_send(event);
+            let _ = ctx.event_tx.blocking_send(event);
         }
     }
 }

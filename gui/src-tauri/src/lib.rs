@@ -1144,13 +1144,6 @@ async fn accept_file_transfer(
     transfer_id: String,
     save_path: Option<String>,
 ) -> Result<(), CommandError> {
-    if !zerog::core::config::load_license_status().is_pro() {
-        return Err(CommandError {
-            code: "feature_unavailable",
-            message: "File transfer is not available in this release.".to_string(),
-            details: None,
-        });
-    }
     let state = app_handle.state::<AppState>();
     let controller = state
         .controller
@@ -1159,6 +1152,14 @@ async fn accept_file_transfer(
     let sync = controller
         .transfer_sync()
         .ok_or_else(|| internal_error("transfer engine not running"))?;
+    if !zerog::core::config::load_license_status().is_pro() {
+        let _ = sync.reject_transfer(&transfer_id, "The other device cannot receive files.");
+        return Err(CommandError {
+            code: "feature_unavailable",
+            message: "File transfer is not available in this release.".to_string(),
+            details: None,
+        });
+    }
     let target_dir = match save_path {
         Some(p) => std::path::PathBuf::from(p),
         None => zerog::core::transfer::DownloadFolder::resolve(),

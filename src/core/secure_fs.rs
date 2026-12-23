@@ -11,33 +11,39 @@ use std::path::Path;
 
 /// Writes `data` to `path`, restricting the file to the current user.
 ///
-/// Existing files are truncated and their permissions are tightened. Unsigned
-/// platforms fall back to a plain write.
+/// The data goes to a temporary sibling first and then replaces `path`, so an
+/// interrupted write never leaves a half-written file behind.
 pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut temp_name = target
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    temp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temp = target.with_file_name(temp_name);
+
+    let written = write_new_private_file(&temp, data).and_then(|()| fs::rename(&temp, &target));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
+}
+
+fn write_new_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(data)
+        options.mode(0o600);
     }
-
+    let mut file = options.open(path)?;
     #[cfg(windows)]
-    {
-        fs::write(path, data)?;
-        windows_acl::apply_private_dacl(path)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        fs::write(path, data)
-    }
+    windows_acl::apply_private_dacl(path)?;
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 /// Tightens the permissions of an existing path to the current user.

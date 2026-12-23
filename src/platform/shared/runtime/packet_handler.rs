@@ -20,7 +20,7 @@ use super::super::topology::{
 use super::ThreadContext;
 use super::cursor_runtime::{HandoffAck, HandoffRequest};
 use super::edge_transitions::handle_owner_cursor_position;
-use super::motion::SessionMotion;
+use super::motion::{ControlKind, SessionMotion};
 use super::process_network_event_internal;
 use super::smoother::MovementSmoother;
 use super::transport::event_is_input;
@@ -127,6 +127,10 @@ fn handle_received_event(
     if event_is_input(&event) {
         ctx.network.record_inbound_input_event();
     }
+    if requires_established_peer(&event) && established_peer_id(ctx, conn).is_none() {
+        debug!(peer = %addr, "ignored event from a peer without an approved session");
+        return;
+    }
 
     match event {
         Event::TakeControl {
@@ -138,6 +142,14 @@ fn handle_received_event(
             via_peer_id,
             ..
         } => {
+            if !motion.matches_receiving(sender_id, motion_session_id)
+                && !motion
+                    .control_order
+                    .admit(conn, sender_id, ControlKind::Cursor, request_seq)
+            {
+                debug!(peer = %addr, request_seq, "ignored repeated TakeControl copy");
+                return;
+            }
             let Some(request) = HandoffRequest::from_wire(
                 edge,
                 receiver_position_bp,
@@ -191,7 +203,16 @@ fn handle_received_event(
             request_seq,
             accepted,
         } => handle_take_control_ack(ctx, conn, request_seq, accepted, &mut motion.smoother),
-        Event::ReleaseControl => handle_release_control(ctx, &mut motion.smoother),
+        Event::ReleaseControl => {
+            if !motion
+                .control_order
+                .admit(conn, sender_id, ControlKind::Cursor, request_seq)
+            {
+                debug!(peer = %addr, request_seq, "ignored repeated ReleaseControl copy");
+                return;
+            }
+            handle_release_control(ctx, conn, &mut motion.smoother);
+        }
         Event::Ping {
             nonce,
             sent_mono_us,
@@ -203,8 +224,18 @@ fn handle_received_event(
                     echo_mono_us: sent_mono_us,
                 }],
             );
+            if let Some(peer_id) = established_peer_id(ctx, conn) {
+                ctx.network.send_missed_layout_edit(&peer_id, conn);
+            }
         }
-        Event::LayoutUpdate { update } => handle_layout_update(ctx, addr, update),
+        Event::LayoutUpdate { update } => {
+            if motion
+                .control_order
+                .admit(conn, sender_id, ControlKind::Layout, request_seq)
+            {
+                handle_layout_update(ctx, addr, update);
+            }
+        }
         Event::ConnectionRequest { .. }
         | Event::ConnectionAccept { .. }
         | Event::ConnectionReject { .. } => {
@@ -217,9 +248,15 @@ fn handle_received_event(
             handle_unpair_notification(ctx, conn, peer_id, peer_name, &mut motion.smoother);
         }
         Event::PairingPending { peer_id } => {
+            if !names_sender(ctx, conn, &peer_id) {
+                return;
+            }
             ctx.network.publish_pairing_pending(&peer_id);
         }
         Event::PairingApproved { peer_id } => {
+            if !names_sender(ctx, conn, &peer_id) {
+                return;
+            }
             ctx.network.publish_pairing_approved(&peer_id);
         }
         Event::Heartbeat { .. } | Event::Pong { .. } => {}
@@ -306,15 +343,69 @@ fn handle_received_event(
                 sync.handle_received_cancel(&transfer_id);
             }
         }
-        other => handle_owned_event(ctx, other, request_seq, sender_id, &mut motion.smoother),
+        other => handle_owned_event(
+            ctx,
+            conn,
+            other,
+            request_seq,
+            sender_id,
+            &mut motion.smoother,
+        ),
     }
 }
 
+fn sender_peer_id(ctx: &ThreadContext, conn: &TrackedConnection) -> Option<String> {
+    let peer_id = conn.peer_id();
+    if peer_id.is_empty() {
+        ctx.network.peer_id_for_addr(conn.addr())
+    } else {
+        Some(peer_id)
+    }
+}
+
+fn established_peer_id(ctx: &ThreadContext, conn: &TrackedConnection) -> Option<String> {
+    sender_peer_id(ctx, conn).filter(|peer_id| ctx.network.peer_addr(peer_id).is_some())
+}
+
+fn names_sender(ctx: &ThreadContext, conn: &TrackedConnection, claimed_peer_id: &str) -> bool {
+    let matches = sender_peer_id(ctx, conn).is_some_and(|peer_id| {
+        canonical_peer_id(&peer_id) == canonical_peer_id(claimed_peer_id)
+    });
+    if !matches {
+        warn!(peer = %conn.addr(), "ignored session event naming a different peer");
+    }
+    matches
+}
+
+fn sender_drives_this_machine(ctx: &ThreadContext, conn: &TrackedConnection) -> bool {
+    ctx.mode_phase
+        .receiving_session()
+        .is_some_and(|(driver_peer_id, driver_addr, _)| {
+            driver_addr == conn.addr()
+                || sender_peer_id(ctx, conn).as_deref() == Some(driver_peer_id.as_str())
+        })
+}
+
+fn requires_established_peer(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::TakeControl { .. }
+            | Event::RedirectControl { .. }
+            | Event::LayoutUpdate { .. }
+            | Event::ClipboardText { .. }
+            | Event::ClipboardAck { .. }
+            | Event::ClipboardSyncRequest { .. }
+            | Event::FileOffer { .. }
+            | Event::FileAccept { .. }
+            | Event::FileReject { .. }
+            | Event::FileChunk { .. }
+            | Event::FileAck { .. }
+            | Event::FileCancel { .. }
+    )
+}
+
 fn handle_layout_update(ctx: &ThreadContext, addr: SocketAddr, update: LayoutUpdateEvent) {
-    let sender_peer_id = ctx
-        .network
-        .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_addr(addr));
+    let sender_peer_id = ctx.network.peer_id_for_addr(addr);
     let receiver_peer_id = ctx
         .local_identity
         .as_ref()
@@ -329,6 +420,13 @@ fn handle_layout_update(ctx: &ThreadContext, addr: SocketAddr, update: LayoutUpd
         );
         return;
     };
+    if !ctx
+        .network
+        .accepts_layout_from(sender_peer_id, update.timestamp)
+    {
+        debug!(sender_peer_id, "kept the newer local layout edit");
+        return;
+    }
     let Some(update) = update.rebased_for(sender_peer_id, receiver_peer_id) else {
         debug!(
             sender_peer_id,
@@ -343,11 +441,30 @@ fn handle_layout_update(ctx: &ThreadContext, addr: SocketAddr, update: LayoutUpd
 
 fn handle_owned_event(
     ctx: &ThreadContext,
+    conn: &Arc<TrackedConnection>,
     event: Event,
     request_seq: u32,
     sender_id: u64,
     smoother: &mut MovementSmoother,
 ) {
+    if !sender_drives_this_machine(ctx, conn) {
+        if let Event::MouseMove {
+            total_dx,
+            total_dy,
+            motion_session_id,
+            ..
+        } = event
+        {
+            smoother.buffer_early_motion(
+                sender_id,
+                request_seq,
+                motion_session_id,
+                total_dx,
+                total_dy,
+            );
+        }
+        return;
+    }
     if !ctx.mode_phase.mode().owns_cursor() {
         return;
     }
@@ -560,8 +677,7 @@ fn prepare_handoff(
     };
     let sender_peer_id = ctx
         .network
-        .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_addr(addr));
+        .peer_id_for_addr(addr);
     // A handoff relayed by the driving peer crosses the edge this machine
     // shares with `via_peer_id`, so the entry point comes from that contact.
     let edge_peer_id = via_peer_id.map(canonical_peer_id);
@@ -569,6 +685,7 @@ fn prepare_handoff(
         let edge_peer = edge_peer_id.as_deref().unwrap_or(peer_id);
         ctx.contacts
             .contact_for_peer_local_position(edge_peer, receiver_edge, request.receiver_position_bp)
+            .or_else(|| ctx.contacts.move_fallback_to_edge(edge_peer, receiver_edge))
             .map(|contact| (peer_id.to_owned(), contact))
     });
     let Some((sender_peer_id, contact)) = contact else {
@@ -682,7 +799,19 @@ fn complete_handoff(
     motion.smoother.commit_injection(entry);
 }
 
-fn handle_release_control(ctx: &ThreadContext, smoother: &mut MovementSmoother) {
+fn handle_release_control(
+    ctx: &ThreadContext,
+    conn: &Arc<TrackedConnection>,
+    smoother: &mut MovementSmoother,
+) {
+    let peer_id = sender_peer_id(ctx, conn);
+    if !ctx
+        .mode_phase
+        .is_session_peer(peer_id.as_deref(), conn.addr())
+    {
+        debug!(peer = %conn.addr(), "ignored ReleaseControl from a peer without a cursor session");
+        return;
+    }
     info!(
         domain = "runtime.extent",
         transition_key = "release_control_received",
@@ -755,8 +884,7 @@ fn handle_take_control_ack(
     let addr = conn.addr();
     let peer_id = ctx
         .network
-        .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_addr(addr));
+        .peer_id_for_addr(addr);
 
     if let Some(outcome) =
         ctx.mode_phase
@@ -859,8 +987,7 @@ fn handle_redirect_request(
     let addr = conn.addr();
     let sender_peer_id = ctx
         .network
-        .peer_id_for_addr(addr)
-        .or_else(|| ctx.network.peer_id_for_addr(addr));
+        .peer_id_for_addr(addr);
     let target_peer_id = canonical_peer_id(target_peer_id);
     let ignore = |reason: &'static str| {
         debug!(
@@ -1042,10 +1169,14 @@ fn handle_disconnect_notification(
     peer_name: String,
     smoother: &mut MovementSmoother,
 ) {
+    if !names_sender(ctx, conn, &peer_id) {
+        return;
+    }
     let addr = conn.addr();
     ctx.network.register_conn_addr(addr, &peer_id);
-    super::loops::recover_from_peer_loss(ctx, Some(&peer_id), addr, "disconnect_notification");
-    smoother.deactivate();
+    if super::loops::recover_from_peer_loss(ctx, Some(&peer_id), addr, "disconnect_notification") {
+        smoother.deactivate();
+    }
     ctx.network.mark_disconnected(&peer_id, &peer_name, addr);
     if let Some(sync) = ctx.clipboard_sync.as_ref() {
         sync.on_peer_disconnect();
@@ -1065,10 +1196,14 @@ fn handle_unpair_notification(
     peer_name: String,
     smoother: &mut MovementSmoother,
 ) {
+    if !names_sender(ctx, conn, &peer_id) {
+        return;
+    }
     let addr = conn.addr();
     ctx.network.register_conn_addr(addr, &peer_id);
-    super::loops::recover_from_peer_loss(ctx, Some(&peer_id), addr, "unpair_notification");
-    smoother.deactivate();
+    if super::loops::recover_from_peer_loss(ctx, Some(&peer_id), addr, "unpair_notification") {
+        smoother.deactivate();
+    }
     ctx.network.mark_disconnected(&peer_id, &peer_name, addr);
     if let Some(sync) = ctx.clipboard_sync.as_ref() {
         sync.on_peer_disconnect();
@@ -1132,6 +1267,51 @@ mod tests {
             assert!(a_contact.here_span.start_bp > 0 || a_contact.here_span.end_bp < 10_000);
             assert!(b_contact.here_span.start_bp > 0 || b_contact.here_span.end_bp < 10_000);
 
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn input_from_a_peer_that_is_not_driving_is_ignored() -> Result<()> {
+        use crate::core::events::{Event, PROTOCOL_VERSION, Packet};
+        use crate::platform::shared::test_support::{
+            DEFAULT_WAIT_TIMEOUT, InjectedCall, TestPeer, TestPeerRow, drive_to_edge,
+        };
+
+        fn send_key(from: &TestPeer, to: &TestPeer, keycode: u32) -> Result<()> {
+            let packet = Packet {
+                version: PROTOCOL_VERSION,
+                sender_id: from.sender_id,
+                seq: 1_000_000,
+                t_mono_us: 1,
+                events: vec![Event::KeyPress { keycode }],
+            };
+            from.endpoint
+                .connection_for_peer(&to.peer_id)
+                .expect("peers should be connected")
+                .send_control_blocking(bincode::serialize(&packet)?)
+        }
+
+        with_tokio_runtime(|| {
+            let row = TestPeerRow::fully_connected()?;
+            drive_to_edge(&row.a, PeerEdge::Right, 500)?;
+            row.b.wait_for_calls("handoff to b", DEFAULT_WAIT_TIMEOUT, |calls| {
+                calls
+                    .iter()
+                    .any(|call| matches!(call, InjectedCall::CursorWarped { .. }))
+            })?;
+
+            send_key(&row.c, &row.b, 0x04)?;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            send_key(&row.a, &row.b, 0x05)?;
+            row.b.wait_for_calls("driver key", DEFAULT_WAIT_TIMEOUT, |calls| {
+                calls.contains(&InjectedCall::KeyPress { keycode: 0x05 })
+            })?;
+            let injected = row.b.take_injected();
+            assert!(
+                !injected.contains(&InjectedCall::KeyPress { keycode: 0x04 }),
+                "{injected:?}"
+            );
             Ok(())
         })
     }

@@ -1,5 +1,6 @@
-use crate::core::layout::{ContactList, CrossingSpan};
-use crate::platform::PeerEdge;
+use crate::core::events::LayoutPlacement;
+use crate::core::layout::{ContactList, CrossingSpan, PeerEdgeChoice};
+use crate::platform::{DisplayBounds, PeerEdge};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -22,14 +23,63 @@ pub(crate) struct RuntimeContact {
     pub(crate) is_fallback: bool,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ContactInputs {
+    pub(crate) placements: Vec<LayoutPlacement>,
+    pub(crate) peer_bounds: Vec<(String, DisplayBounds)>,
+    pub(crate) peer_addrs: HashMap<String, SocketAddr>,
+    pub(crate) bootstrap: Vec<PeerEdgeChoice>,
+}
+
+impl ContactInputs {
+    fn resolve(&self, here_bounds: DisplayBounds) -> Vec<RuntimeContact> {
+        let connected: Vec<String> = self.peer_addrs.keys().cloned().collect();
+        let contacts = ContactList::build(
+            &self.placements,
+            &here_bounds,
+            &self.peer_bounds,
+            &connected,
+            &self.bootstrap,
+        );
+        runtime_contacts_for_peers(&contacts, &self.peer_addrs)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LayoutState {
+    inputs: Mutex<ContactInputs>,
     contacts: Mutex<Vec<RuntimeContact>>,
 }
 
 impl LayoutState {
-    pub(crate) fn replace(&self, contacts: Vec<RuntimeContact>) {
+    pub(crate) fn replace(&self, inputs: ContactInputs, here_bounds: DisplayBounds) {
+        let mut current = self.inputs.lock().expect("layout state lock poisoned");
+        *self.contacts.lock().expect("layout state lock poisoned") = inputs.resolve(here_bounds);
+        *current = inputs;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_contacts(&self, contacts: Vec<RuntimeContact>) {
         *self.contacts.lock().expect("layout state lock poisoned") = contacts;
+    }
+
+    pub(crate) fn rebuild_for(&self, here_bounds: DisplayBounds) {
+        let inputs = self.inputs.lock().expect("layout state lock poisoned");
+        *self.contacts.lock().expect("layout state lock poisoned") = inputs.resolve(here_bounds);
+    }
+
+    pub(crate) fn move_fallback_to_edge(
+        &self,
+        peer_id: &str,
+        edge: PeerEdge,
+    ) -> Option<RuntimeContact> {
+        let mut contacts = self.contacts.lock().expect("layout state lock poisoned");
+        let contact = contacts
+            .iter_mut()
+            .find(|contact| contact.is_fallback && contact.peer_id == peer_id)?;
+        contact.here_edge = edge;
+        contact.peer_edge = edge.opposite();
+        Some(contact.clone())
     }
 
     pub(crate) fn contacts(&self) -> Vec<RuntimeContact> {
@@ -208,7 +258,7 @@ mod tests {
             start_bp: 0,
             end_bp: 10_000,
         };
-        state.replace(vec![
+        state.set_contacts(vec![
             super::RuntimeContact {
                 peer_id: "peer-fallback".to_string(),
                 addr: addr(5001),
@@ -257,7 +307,7 @@ mod tests {
             is_fallback: false,
         };
 
-        state.replace(vec![contact.clone()]);
+        state.set_contacts(vec![contact.clone()]);
 
         assert_eq!(state.contacts(), vec![contact]);
     }
@@ -305,7 +355,7 @@ mod tests {
                 "127.0.0.1:5002".parse().expect("valid addr"),
             ),
         ]);
-        state.replace(runtime_contacts_for_peers(&resolved, &peer_addrs));
+        state.set_contacts(runtime_contacts_for_peers(&resolved, &peer_addrs));
 
         let top = state
             .contact_for_position(PeerEdge::Right, 2_500)

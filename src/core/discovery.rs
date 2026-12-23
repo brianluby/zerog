@@ -492,6 +492,7 @@ impl Discovery {
     fn discovered_peer_from_service_info(info: &ServiceInfo) -> Option<DiscoveredPeer> {
         let (primary_addr, addrs) = Self::resolve_socket_addrs(info)?;
         let peer_id = Self::non_empty_trimmed(info.get_property_val_str(TXT_KEY_PEER_ID))
+            .filter(|peer_id| crate::core::peer_state::is_valid_remote_peer_id(peer_id))
             .map(str::to_owned)?;
         let fullname = info.get_fullname().to_owned();
 
